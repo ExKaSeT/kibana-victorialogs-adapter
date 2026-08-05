@@ -1,0 +1,90 @@
+# Environment
+.env
+.env.*
+!.env.example
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Dependencies
+node_modules/
+vendor/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build artifacts
+bin/
+dist/
+build/
+out/
+*.egg-info/
+.next/
+target/
+var/
+*.exe
+*.test
+
+# Go coverage / profiles
+coverage/
+coverage.out
+coverage.html
+coverage.txt
+*.prof
+
+# BoltDB — saved-object store runtime files (default path under var/)
+*.db
+*.db.lock
+
+# Test / cache
+.nyc_output/
+htmlcov/
+.pytest_cache/
+
+# Secrets
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+
+# Docker
+data/
+
+# AI agent tooling & artifacts
+agents/
+.claude/
+.cursor/
+.aider*
+.windsurf/
+.superpowers/
+.playwright-mcp/
+
+# Plans & prompts (agent-generated)
+prompt
+prompt/
+docs/plan
+docs/plan/
+docs/plans/
+docs/superpowers/
+*.plan
+
+# Tool-local config
+.commandcode/
+.edev.json
+
+# Backup & merge leftovers
+*.bak
+*.orig
+*.rej
+*.bck*

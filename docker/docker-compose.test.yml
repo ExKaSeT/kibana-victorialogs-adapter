@@ -1,0 +1,63 @@
+# Test-specific Docker Compose for integration / end-to-end testing.
+# Usage: docker compose -f docker-compose.test.yml up -d --build
+# Then:  go test -tags=integration ./tests/integration/...
+#
+# Matches the adapter architecture: no Elasticsearch. Saved objects live in an
+# embedded BoltDB file (ephemeral /tmp here), log queries go to VictoriaLogs.
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.21
+    container_name: test-etcd
+    command:
+      - etcd
+      - --advertise-client-urls=http://0.0.0.0:2379
+      - --listen-client-urls=http://0.0.0.0:2379
+    ports:
+      - "2379:2379"
+    networks:
+      - internal
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:latest
+    container_name: test-victorialogs
+    command:
+      - "-storageDataPath=/victoria-logs-data"
+      - "-retentionPeriod=1d"
+      - "-retention.maxDiskSpaceUsageBytes=512MB"
+    ports:
+      - "9428:9428"
+    networks:
+      - internal
+
+  proxy:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.test
+    container_name: test-proxy
+    environment:
+      - PROXY_VL_URL=http://victorialogs:9428
+      - PROXY_LISTEN_ADDR=0.0.0.0
+      - PROXY_PORT=9200
+      - PROXY_BOLT_PATH=/tmp/savedobjects.db
+    ports:
+      - "9200:9200"
+    depends_on:
+      - victorialogs
+    networks:
+      - internal
+
+  kibana:
+    image: kibana:8.17.0
+    container_name: test-kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://proxy:9200
+    ports:
+      - "5601:5601"
+    depends_on:
+      - proxy
+    networks:
+      - internal
+
+networks:
+  internal:
+    driver: bridge

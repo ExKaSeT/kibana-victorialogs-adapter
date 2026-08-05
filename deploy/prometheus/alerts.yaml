@@ -1,0 +1,55 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kibana-adapter-alerts
+  namespace: monitoring
+  labels:
+    role: alert-rules
+spec:
+  groups:
+    - name: kibana-adapter
+      rules:
+        - alert: AdapterDown
+          expr: up{job="kibana-adapter"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "kibana-victorialogs-adapter is down"
+            description: "The adapter has been unreachable for 1 minute."
+
+        - alert: AdapterHighBackendErrorRate
+          expr: rate(kibana_proxy_backend_errors_total[5m]) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High backend error rate ({{ $labels.backend }})"
+            description: "Backend {{ $labels.backend }} error rate is {{ $value | humanize }} errors/sec."
+
+        - alert: AdapterHighTranslationErrorRate
+          expr: rate(kibana_proxy_translation_errors_total[5m]) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High translation error rate"
+            description: "Translation error rate is {{ $value | humanize }} errors/sec."
+
+        - alert: AdapterSlowRequests
+          expr: histogram_quantile(0.99, rate(kibana_proxy_request_duration_seconds_bucket[5m])) > 2
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Slow proxy requests (p99 > 2s)"
+            description: "p99 request latency is {{ $value | humanizeDuration }}."
+
+        - alert: AdapterSavedObjectErrors
+          expr: rate(kibana_proxy_requests_total{route="saved_object",status_class="5xx"}[5m]) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "BoltDB saved-object errors"
+            description: "Saved-object route error rate is {{ $value | humanize }} errors/sec. Check BoltDB file health."

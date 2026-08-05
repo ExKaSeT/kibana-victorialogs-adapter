@@ -1,0 +1,498 @@
+openapi: 3.0.3
+info:
+  title: kibana-victorialogs-adapter
+  version: 0.1.0
+  description: |
+    API gateway that lets Kibana use VictoriaLogs as its log backend — no
+    Elasticsearch required. This spec documents the Elasticsearch API surface the
+    proxy exposes, each path annotated with its real support status via the
+    `x-proxy-support` extension:
+
+    - `translated` — the ES request is translated to LogsQL and answered from VictoriaLogs.
+    - `stubbed` — answered by an in-process stub (metadata/security) so Kibana boots.
+    - `savedobjects` — served by the embedded saved-object store (bolt/memory/etcd).
+    - `admin` — adapter operational endpoints (health, metrics, backup, this spec).
+    - `unsupported` — the route is recognized but rejected with `400 unsupported_feature`.
+
+    Query and aggregation translation is documented in
+    [docs/RFC.md](RFC.md) (see "Query Coverage"); Kibana version pairing in
+    [docs/RFC.md](RFC.md) (see "Kibana Version Support").
+
+    ## Unsupported ES API families
+
+    The following ES families are recognized by the classifier but rejected as
+    `unsupported_feature` (they have no VictoriaLogs equivalent):
+
+    - **Search/query:** `nested`, `has_child`/`has_parent`, `span_*`, `geo_*`,
+      `more_like_this`, `script`/`script_score`, `percolate`, `distance_feature`,
+      `rank_feature`, `pinned`, `knn`, `semantic`, `sparse_vector`,
+      `text_expansion`, `weighted_tokens`, `intervals`, `terms_set`.
+    - **Aggregations:** `top_hits`, `nested`/`reverse_nested`/`children`/`parent`,
+      `significant_terms`/`significant_text`, `geo_*`, `matrix_stats`,
+      `string_stats`, `weighted_avg`, `median_absolute_deviation`, `t_test`,
+      `rate`, `sampler`/`diversified_sampler`/`random_sampler`, `ip_prefix`,
+      `time_series`, `variable_width_histogram`, `boxplot`, `scripted_metric`,
+      and script pipelines (`bucket_script`, `bucket_selector`, `moving_fn`,
+      `bucket_correlation`, `bucket_count_ks_test`).
+servers:
+  - url: /
+# The proxy performs no authentication (security endpoints are stubbed to pass
+# Kibana's probes), so no operation requires security.
+security: []
+tags:
+  - name: Search
+    description: Log search translated to LogsQL (and saved-object search).
+  - name: SavedObjects
+    description: Saved-object CRUD over the embedded store.
+  - name: Metadata
+    description: Stubbed ES cluster metadata so Kibana boots.
+  - name: Security
+    description: Stubbed auth/privilege probes.
+  - name: Admin
+    description: Adapter operational endpoints.
+paths:
+  /:
+    get:
+      tags: [Metadata]
+      summary: ES root info
+      x-proxy-support: stubbed
+      x-proxy-notes: Reports the configured ES version (`PROXY_ES_VERSION`) and product headers so Kibana's version check passes.
+      responses:
+        '200': { description: ES info, $ref: '#/components/responses/OK' }
+  /{index}/_search:
+    post:
+      tags: [Search]
+      summary: Search documents (translated to LogsQL)
+      x-proxy-support: translated
+      x-proxy-notes: >
+        Query DSL translated per docs/RFC.md (match family, terms,
+        bool, range, wrappers, etc.); unsupported query types return 400
+        unsupported_feature. Aggregations attach one VL stats query per bucket;
+        size>=PROXY_STREAM_THRESHOLD streams.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      requestBody:
+        $ref: '#/components/requestBodies/SearchBody'
+      responses:
+        '200': { $ref: '#/components/responses/SearchOK' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+  /_search:
+    post:
+      tags: [Search]
+      summary: Root search (saved-object PIT search)
+      x-proxy-support: savedobjects
+      responses:
+        '200': { $ref: '#/components/responses/SearchOK' }
+  /{index}/_msearch:
+    post:
+      tags: [Search]
+      summary: Multi-search (NDJSON header/body pairs)
+      x-proxy-support: translated
+      x-proxy-notes: Each pair reuses the full _search path (agg attachment + typed per-entry errors). The request body is NDJSON header/body pairs; the response is a single application/json object {"responses":[...]} with one ES response object per pair.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200':
+          description: A single JSON object {"responses":[...]}; one ES response object per pair.
+          content:
+            application/json:
+              schema: { type: object }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /{index}/_async_search:
+    post:
+      tags: [Search]
+      summary: Async search (returned synchronously, wrapped)
+      x-proxy-support: translated
+      x-proxy-notes: Executes synchronously and returns the result in the _async_search envelope (is_running=false).
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200': { description: Async envelope wrapping an ES search response. }
+  /_async_search/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Search]
+      summary: Async search status (stub)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Completed async envelope. }
+    delete:
+      tags: [Search]
+      summary: Delete async search (stub)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: '{ "acknowledged": true }' }
+  /_search/scroll:
+    post:
+      tags: [Search]
+      summary: Scroll continuation
+      x-proxy-support: translated
+      x-proxy-notes: Scroll contexts expire after PROXY_SCROLL_TTL (default 1m).
+      responses:
+        '200': { $ref: '#/components/responses/SearchOK' }
+  /_bulk:
+    post:
+      tags: [SavedObjects]
+      summary: Bulk saved-object write
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Bulk response. }
+  /_mget:
+    post:
+      tags: [SavedObjects]
+      summary: Multi-get saved objects
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Multi-get response. }
+  /_pit:
+    post:
+      tags: [SavedObjects]
+      summary: Open a point-in-time
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: PIT id. }
+    delete:
+      tags: [SavedObjects]
+      summary: Release a point-in-time
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: '{ "succeeded": true, "num_freed": 1 }' }
+  /_reindex:
+    post:
+      tags: [SavedObjects]
+      summary: Reindex saved objects
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Reindex ack. }
+  /_tasks/{task_id}:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [SavedObjects]
+      summary: Task status (stub)
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Task status stub. }
+  /{index}/_mapping:
+    get:
+      tags: [Metadata]
+      summary: Index mapping (stubbed)
+      x-proxy-support: stubbed
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200': { description: Stubbed mapping. }
+  /{index}/_field_caps:
+    get:
+      tags: [Metadata]
+      summary: Field capabilities (from VictoriaLogs)
+      x-proxy-support: translated
+      x-proxy-notes: Exposes VL fields via /select/logsql/field_names; _time is surfaced as @timestamp (date).
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200': { description: Field capabilities. }
+  /{index}/_stats:
+    get:
+      tags: [Metadata]
+      summary: Index stats (stubbed)
+      x-proxy-support: stubbed
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      responses:
+        '200': { description: Stubbed index stats. }
+  /_alias:
+    get:
+      tags: [SavedObjects]
+      summary: List aliases
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Aliases. }
+  /_aliases:
+    post:
+      tags: [SavedObjects]
+      summary: Apply alias actions
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: '{ "acknowledged": true }' }
+  /.kibana/{path}:
+    parameters:
+      - $ref: '#/components/parameters/KibanaPath'
+    get:
+      tags: [SavedObjects]
+      summary: Kibana saved-object get/search
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Saved object(s). }
+    post:
+      tags: [SavedObjects]
+      summary: Kibana saved-object create/update
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Saved object write result. }
+    put:
+      tags: [SavedObjects]
+      summary: Kibana saved-object index
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Saved object write result. }
+    delete:
+      tags: [SavedObjects]
+      summary: Kibana saved-object delete
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Delete result. }
+  /api/saved_objects/{type}/{id}:
+    parameters:
+      - $ref: '#/components/parameters/SOType'
+      - $ref: '#/components/parameters/SOId'
+    get:
+      tags: [SavedObjects]
+      summary: Saved-object client API get
+      x-proxy-support: savedobjects
+      responses:
+        '200': { description: Saved object. }
+  /_security/_authenticate:
+    get:
+      tags: [Security]
+      summary: Authenticate probe (stubbed)
+      x-proxy-support: stubbed
+      x-proxy-notes: Returns a stubbed user so Kibana's auth probe passes.
+      responses:
+        '200': { description: Authenticated user stub. }
+  /_security/_has_privileges:
+    post:
+      tags: [Security]
+      summary: Has-privileges probe (stubbed)
+      x-proxy-support: stubbed
+      x-proxy-notes: Returns all-true privileges so Kibana's UI is un gated.
+      responses:
+        '200': { description: All-true privileges. }
+  /_cluster/health:
+    get:
+      tags: [Metadata]
+      summary: Cluster health (stubbed green)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: '{ "status": "green" }' }
+  /_nodes:
+    get:
+      tags: [Metadata]
+      summary: Nodes info (stubbed)
+      x-proxy-support: stubbed
+      x-proxy-notes: Reports the configured ES version.
+      responses:
+        '200': { description: Stubbed node info. }
+  /_xpack:
+    get:
+      tags: [Metadata]
+      summary: XPack info (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed xpack info. }
+  /_license:
+    get:
+      tags: [Metadata]
+      summary: License (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed license. }
+  /_cat/indices:
+    get:
+      tags: [Metadata]
+      summary: Cat indices (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed cat indices. }
+  /_resolve/index/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Metadata]
+      summary: Resolve index (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed resolve. }
+  /_index_template/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Metadata]
+      summary: Index template (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed template. }
+  /_data_stream/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Metadata]
+      summary: Data stream (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed data stream. }
+  /_ilm/policy/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Metadata]
+      summary: ILM policy (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed ILM policy. }
+  /_snapshot:
+    get:
+      tags: [Metadata]
+      summary: Snapshot repositories (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed snapshot repos. }
+  /_ml:
+    get:
+      tags: [Metadata]
+      summary: ML info (stubbed)
+      x-proxy-support: stubbed
+      responses:
+        '200': { description: Stubbed ML info. }
+  /health:
+    get:
+      tags: [Admin]
+      summary: Liveness probe
+      x-proxy-support: admin
+      responses:
+        '200': { description: Proxy is live. }
+  /health/ready:
+    get:
+      tags: [Admin]
+      summary: Readiness probe (checks VictoriaLogs)
+      x-proxy-support: admin
+      responses:
+        '200': { description: Proxy + VL ready. }
+        '503': { description: VL unreachable or shutting down. }
+  /metrics:
+    get:
+      tags: [Admin]
+      summary: Prometheus metrics
+      x-proxy-support: admin
+      responses:
+        '200':
+          description: Prometheus exposition.
+          content:
+            text/plain:
+              schema: { type: string }
+  /_savedobjects/backup:
+    get:
+      tags: [Admin]
+      summary: Saved-object backup snapshot
+      x-proxy-support: admin
+      x-proxy-notes: Consistent BoltDB snapshot; 501 on non-bolt engines (use etcdctl for etcd).
+      responses:
+        '200':
+          description: Backup file.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '501': { description: Backup unsupported for this storage engine. }
+  /openapi.yaml:
+    get:
+      tags: [Admin]
+      summary: This OpenAPI specification
+      x-proxy-support: admin
+      responses:
+        '200':
+          description: The OpenAPI spec.
+          content:
+            application/yaml:
+              schema: { type: string }
+components:
+  parameters:
+    Index:
+      name: index
+      in: path
+      required: true
+      schema: { type: string }
+      description: Index / data-stream pattern.
+    KibanaPath:
+      name: path
+      in: path
+      required: true
+      schema: { type: string }
+      description: Saved-object path under .kibana (doc id, _search, _mapping, ...).
+    SOType:
+      name: type
+      in: path
+      required: true
+      schema: { type: string }
+    SOId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+  requestBodies:
+    SearchBody:
+      description: ES _search body (query DSL + aggregations + size).
+      required: false
+      content:
+        application/json:
+          schema: { type: object }
+  responses:
+    OK:
+      description: OK.
+    BadRequest:
+      description: Malformed or unsupported request.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    BadGateway:
+      description: VictoriaLogs error.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    SearchOK:
+      description: ES _search response.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SearchResponse' }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            type: { type: string, example: unsupported_feature }
+            reason: { type: string, example: no vector support in VictoriaLogs }
+        status: { type: integer, example: 400 }
+      example:
+        error: { type: unsupported_feature, reason: no vector support in VictoriaLogs }
+        status: 400
+    SearchResponse:
+      type: object
+      properties:
+        took: { type: integer }
+        hits:
+          type: object
+          properties:
+            total: { type: object }
+            hits: { type: array, items: { type: object } }
+        aggregations: { type: object }

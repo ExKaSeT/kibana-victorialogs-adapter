@@ -1,0 +1,82 @@
+services:
+  victorialogs:
+    image: victoriametrics/victoria-logs:latest
+    container_name: kibana-vl-victorialogs
+    restart: unless-stopped
+    # Low retention so continuous ingestion (see loggen) stays disk-bounded:
+    # keep 1 day of logs and never exceed 512MB on disk (oldest partitions drop).
+    command:
+      - "-storageDataPath=/victoria-logs-data"
+      - "-retentionPeriod=1d"
+      - "-retention.maxDiskSpaceUsageBytes=512MB"
+    ports:
+      - "9428:9428"
+    volumes:
+      - vldata:/victoria-logs-data
+    networks:
+      - internal
+
+  loggen:
+    image: curlimages/curl:8.11.1
+    container_name: kibana-vl-loggen
+    restart: unless-stopped
+    entrypoint: ["sh", "/scripts/generate-logs.sh"]
+    environment:
+      VL_URL: "http://victorialogs:9428"
+      INTERVAL: ${LOGGEN_INTERVAL:-5}
+      BATCH: ${LOGGEN_BATCH:-20}
+    volumes:
+      - ../scripts:/scripts:ro
+    depends_on:
+      victorialogs:
+        condition: service_started
+    networks:
+      - internal
+
+  proxy:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: kibana-vl-proxy
+    restart: unless-stopped
+    ports:
+      - "9200:9200"
+    environment:
+      PROXY_VL_URL: "http://victorialogs:9428"
+      PROXY_LISTEN_ADDR: "0.0.0.0"
+      PROXY_PORT: "9200"
+      PROXY_BOLT_PATH: "/data/savedobjects.db"
+      # Reported ES version; pair with the kibana image below (share major, <= minor).
+      PROXY_ES_VERSION: ${PROXY_ES_VERSION:-8.17.0}
+      PROXY_LOG_LEVEL: ${PROXY_LOG_LEVEL:-info}
+      PROXY_FIELD_CACHE_TTL: ${PROXY_FIELD_CACHE_TTL:-60s}
+      PROXY_FIELD_CACHE_MAX: ${PROXY_FIELD_CACHE_MAX:-1000}
+    volumes:
+      - proxydata:/data
+    depends_on:
+      victorialogs:
+        condition: service_started
+    networks:
+      - internal
+
+  kibana:
+    image: kibana:8.17.0
+    container_name: kibana-vl-kibana
+    restart: unless-stopped
+    ports:
+      - "5601:5601"
+    environment:
+      ELASTICSEARCH_HOSTS: "http://proxy:9200"
+    depends_on:
+      proxy:
+        condition: service_started
+    networks:
+      - internal
+
+volumes:
+  vldata:
+  proxydata:
+
+networks:
+  internal:
+    driver: bridge

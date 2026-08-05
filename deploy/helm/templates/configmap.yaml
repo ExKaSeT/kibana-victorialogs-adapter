@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kibana-victorialogs-adapter.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+data:
+  config.yaml: |
+    listen:
+      address: "0.0.0.0"
+      port: 9200
+    backends:
+      victorialogs:
+        url: {{ .Values.config.vlURL | quote }}
+    savedobjects:
+      bolt_path: {{ .Values.config.boltPath | quote }}
+      scroll_ttl: {{ .Values.config.scrollTTL }}
+    es_version: {{ .Values.config.esVersion | quote }}
+    field_cache:
+      ttl: {{ .Values.config.fieldCacheTTL }}
+      max_entries: {{ .Values.config.fieldCacheMax }}
+    logging:
+      level: {{ .Values.config.logLevel }}
+      format: json
+    search:
+      stream_threshold: {{ .Values.config.streamThreshold }}
+    rate_limit:
+      rps: {{ .Values.config.rateLimitRPS }}
+      burst: {{ .Values.config.rateLimitBurst }}
+    store:
+      backend: {{ .Values.config.storeBackend | quote }}
+      {{- with .Values.config.etcdEndpoints }}
+      etcd_endpoints: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- with .Values.config.tenants }}
+    tenants: {{- toYaml . | nindent 6 }}
+    {{- end }}

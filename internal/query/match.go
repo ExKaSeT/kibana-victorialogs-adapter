@@ -1,0 +1,155 @@
+package query
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// MatchNode is the ES "match" query: a full-text term match. Operator "and"
+// requires every whitespace-delimited term; any other value ORs them. VL has no
+// scoring, so each term becomes a phrase filter.
+type MatchNode struct {
+	Field, Query, Operator string
+}
+
+func (n *MatchNode) NodeType() string { return "match" }
+
+type MatchHandler struct{}
+
+func (h *MatchHandler) QueryType() string { return "match" }
+
+func (h *MatchHandler) Translate(node ASTNode) (string, error) {
+	n, ok := node.(*MatchNode)
+	if !ok {
+		return "", fmt.Errorf("match handler: wrong node type")
+	}
+	terms := splitTerms(n.Query)
+	if len(terms) == 0 {
+		return matchAllLogsQL, nil
+	}
+	esc := escapeTerms(terms)
+	if n.Operator == "and" {
+		parts := make([]string, len(esc))
+		for i, t := range esc {
+			parts[i] = vlPhrase(n.Field, t)
+		}
+		return strings.Join(parts, " AND "), nil
+	}
+	return vlPhrase(n.Field, strings.Join(esc, "|")), nil
+}
+
+// MatchPhraseNode is the ES "match_phrase" query: terms in the given order as a
+// single phrase. Special regex characters are escaped so the phrase is literal.
+type MatchPhraseNode struct {
+	Field, Query string
+}
+
+func (n *MatchPhraseNode) NodeType() string { return "match_phrase" }
+
+type MatchPhraseHandler struct{}
+
+func (h *MatchPhraseHandler) QueryType() string { return "match_phrase" }
+
+func (h *MatchPhraseHandler) Translate(node ASTNode) (string, error) {
+	n, ok := node.(*MatchPhraseNode)
+	if !ok {
+		return "", fmt.Errorf("match_phrase handler: wrong node type")
+	}
+	if strings.TrimSpace(n.Query) == "" {
+		return matchAllLogsQL, nil
+	}
+	return vlPhrase(n.Field, regexp.QuoteMeta(n.Query)), nil
+}
+
+// MatchPhrasePrefixNode is the ES "match_phrase_prefix" query: the phrase with
+// its final token treated as a prefix (matches any continuation).
+type MatchPhrasePrefixNode struct {
+	Field, Query string
+}
+
+func (n *MatchPhrasePrefixNode) NodeType() string { return "match_phrase_prefix" }
+
+type MatchPhrasePrefixHandler struct{}
+
+func (h *MatchPhrasePrefixHandler) QueryType() string { return "match_phrase_prefix" }
+
+func (h *MatchPhrasePrefixHandler) Translate(node ASTNode) (string, error) {
+	n, ok := node.(*MatchPhrasePrefixNode)
+	if !ok {
+		return "", fmt.Errorf("match_phrase_prefix handler: wrong node type")
+	}
+	return vlPhrase(n.Field, prefixExpr(n.Query)), nil
+}
+
+// MatchBoolPrefixNode is the ES "match_bool_prefix" query: every term but the
+// last is an exact match; the last is a prefix. The operator field, when "or",
+// joins with OR (default AND).
+type MatchBoolPrefixNode struct {
+	Field, Query, Operator string
+}
+
+func (n *MatchBoolPrefixNode) NodeType() string { return "match_bool_prefix" }
+
+type MatchBoolPrefixHandler struct{}
+
+func (h *MatchBoolPrefixHandler) QueryType() string { return "match_bool_prefix" }
+
+func (h *MatchBoolPrefixHandler) Translate(node ASTNode) (string, error) {
+	n, ok := node.(*MatchBoolPrefixNode)
+	if !ok {
+		return "", fmt.Errorf("match_bool_prefix handler: wrong node type")
+	}
+	terms := splitTerms(n.Query)
+	if len(terms) == 0 {
+		return matchAllLogsQL, nil
+	}
+	esc := escapeTerms(terms)
+	parts := make([]string, len(esc))
+	for i, t := range esc {
+		if i == len(esc)-1 {
+			parts[i] = vlPhrase(n.Field, t+prefixAny)
+			continue
+		}
+		parts[i] = vlPhrase(n.Field, t)
+	}
+	sep := " AND "
+	if n.Operator == "or" {
+		sep = " OR "
+	}
+	return strings.Join(parts, sep), nil
+}
+
+// prefixAny matches zero or more non-space, non-quote characters; appended to a
+// token to turn it into a prefix inside a VL phrase filter.
+const prefixAny = `[^ "]*`
+
+// prefixExpr turns a phrase into a prefix expression: the final token gains the
+// prefixAny suffix, earlier tokens stay literal (all regex-escaped).
+func prefixExpr(phrase string) string {
+	idx := strings.LastIndex(phrase, " ")
+	if idx < 0 {
+		return regexp.QuoteMeta(phrase) + prefixAny
+	}
+	return regexp.QuoteMeta(phrase[:idx]) + " " + regexp.QuoteMeta(phrase[idx+1:]) + prefixAny
+}
+
+// splitTerms returns the non-empty whitespace-delimited terms of a query string.
+func splitTerms(q string) []string {
+	return strings.Fields(q)
+}
+
+// escapeTerms regex-escapes each term so special characters are matched literally.
+func escapeTerms(terms []string) []string {
+	esc := make([]string, len(terms))
+	for i, t := range terms {
+		esc[i] = regexp.QuoteMeta(t)
+	}
+	return esc
+}
+
+// vlPhrase wraps s in VL's phrase filter field:~"...", escaping only the inner
+// double quote so backslash regex escapes (e.g. "\.") survive intact.
+func vlPhrase(field, s string) string {
+	return fmt.Sprintf(`%s:~"%s"`, field, strings.ReplaceAll(s, `"`, `\"`))
+}

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: kibana-adapter
+  namespace: kibana-adapter
+  labels:
+    app: kibana-adapter
+spec:
+  selector:
+    app: kibana-adapter
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200
+  type: ClusterIP
