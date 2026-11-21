@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -129,7 +130,9 @@ var rangeOpOrder = map[string]int{"gte": 0, "gt": 1, "lte": 2, "lt": 3}
 
 func parseRange(data json.RawMessage) (ASTNode, error) {
 	var fields map[string]map[string]any
-	if err := json.Unmarshal(data, &fields); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&fields); err != nil {
 		return nil, fmt.Errorf("parse range query: %w", err)
 	}
 
@@ -145,6 +148,16 @@ func parseRange(data json.RawMessage) (ASTNode, error) {
 		})
 
 		for _, op := range ops {
+			switch op {
+			case "time_zone":
+				node.TimeZone = formatValue(conditions[op])
+				continue
+			case "format":
+				node.Format = formatValue(conditions[op])
+				continue
+			case "boost":
+				continue
+			}
 			node.Conditions = append(node.Conditions, RangeCondition{
 				Op:    op,
 				Value: formatValue(conditions[op]),
@@ -183,6 +196,20 @@ func parseBool(data json.RawMessage) (ASTNode, error) {
 		}
 		*clause.dst = nodes
 	}
+	if raw := obj["minimum_should_match"]; len(raw) > 0 && string(raw) != "null" {
+		minimum, err := parseMinimumShouldMatch(raw, len(node.Should))
+		if err != nil {
+			return nil, err
+		}
+		node.MinimumShouldMatch = minimum
+	}
+	if raw := obj["adjust_pure_negative"]; len(raw) > 0 {
+		var adjust *bool
+		if err := json.Unmarshal(raw, &adjust); err != nil {
+			return nil, fmt.Errorf("parse bool adjust_pure_negative: %w", err)
+		}
+		node.DisablePureNegative = adjust != nil && !*adjust
+	}
 	return node, nil
 }
 
@@ -209,17 +236,19 @@ func parseClauseArray(data json.RawMessage) ([]ASTNode, error) {
 }
 
 func parseQueryString(data json.RawMessage) (ASTNode, error) {
-	var obj map[string]string
+	var obj struct {
+		Query  *string  `json:"query"`
+		Fields []string `json:"fields"`
+	}
 	if err := json.Unmarshal(data, &obj); err != nil {
 		return nil, fmt.Errorf("parse query_string: %w", err)
 	}
 
-	query, ok := obj["query"]
-	if !ok {
+	if obj.Query == nil {
 		return nil, fmt.Errorf("missing 'query' field in query_string")
 	}
 
-	return &QueryStringNode{Query: query}, nil
+	return &QueryStringNode{Query: *obj.Query, Fields: obj.Fields}, nil
 }
 
 func parseWildcard(data json.RawMessage) (ASTNode, error) {
@@ -307,20 +336,40 @@ func parseFieldTextQuery(data json.RawMessage, queryType string) (field, text, o
 		return "", "", "", fmt.Errorf("parse %s query: %w", queryType, e)
 	}
 	for f, raw := range fields {
-		var s string
-		if e := json.Unmarshal(raw, &s); e == nil {
+		if s, ok := queryScalar(raw); ok {
 			return f, s, "", nil
 		}
 		var obj struct {
-			Query    string `json:"query"`
-			Operator string `json:"operator"`
+			Query    json.RawMessage `json:"query"`
+			Operator string          `json:"operator"`
 		}
 		if e := json.Unmarshal(raw, &obj); e == nil {
-			return f, obj.Query, obj.Operator, nil
+			if s, ok := queryScalar(obj.Query); ok {
+				return f, s, obj.Operator, nil
+			}
 		}
 		return "", "", "", fmt.Errorf("empty %s query", queryType)
 	}
 	return "", "", "", fmt.Errorf("empty %s query", queryType)
+}
+
+func queryScalar(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", false
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		return str, true
+	}
+	var num json.Number
+	if json.Unmarshal(raw, &num) == nil {
+		return string(num), true
+	}
+	var boolean bool
+	if json.Unmarshal(raw, &boolean) == nil {
+		return fmt.Sprint(boolean), true
+	}
+	return "", false
 }
 
 // parseFieldValueQuery handles the ES shape {field: {"value": "..."}} or {field: "..."},

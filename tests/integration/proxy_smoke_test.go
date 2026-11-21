@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/metadata"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/proxy"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/metadata"
+	"example.com/kibana-victorialogs-adapter/internal/proxy"
+	"example.com/kibana-victorialogs-adapter/internal/query"
 )
 
 // newSmokeServer boots the full proxy handler with only the dependencies the
@@ -87,7 +87,7 @@ func TestSmoke_ESQLRejectedGracefully(t *testing.T) {
 	srv := newSmokeServer(t)
 
 	resp, err := http.Post(srv.URL+"/_query", "application/json",
-		strings.NewReader(`{"query":"FROM logs | EVAL x = latency_ms * 2"}`))
+		strings.NewReader(`{"query":"FROM logs | JOIN sample ON field"}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}

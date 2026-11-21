@@ -3,6 +3,8 @@ package savedobjects
 import (
 	"encoding/json"
 	"strings"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 // metaBucket stores per-index mappings/settings written by index-admin calls.
@@ -11,21 +13,22 @@ const metaBucket = "_index_meta"
 
 var reservedBuckets = map[string]bool{aliasBucket: true, metaBucket: true}
 
-// IndexMeta is the persisted mappings/settings JSON for an index. Both fields
-// hold raw ES JSON exactly as Kibana wrote it so reads echo writes faithfully.
+// IndexMeta stores the declaration of an index and its original ES metadata.
 type IndexMeta struct {
 	Mappings json.RawMessage `json:"mappings,omitempty"`
 	Settings json.RawMessage `json:"settings,omitempty"`
+	Declared bool            `json:"declared,omitempty"`
 }
 
 // SetIndexMeta persists mappings/settings for index, preserving any field left nil.
 func (s *Store) SetIndexMeta(index string, m IndexMeta) error {
-	return s.engine.Update(func(tx Tx) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(metaBucket))
 		if err != nil {
 			return err
 		}
 		cur := readMeta(b, index)
+		cur.Declared = cur.Declared || m.Declared
 		if len(m.Mappings) > 0 {
 			cur.Mappings = m.Mappings
 		}
@@ -40,7 +43,7 @@ func (s *Store) SetIndexMeta(index string, m IndexMeta) error {
 // IndexMeta returns the stored metadata for index (zero value when absent).
 func (s *Store) IndexMeta(index string) IndexMeta {
 	var m IndexMeta
-	_ = s.engine.View(func(tx Tx) error {
+	_ = s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(metaBucket))
 		if b == nil {
 			return nil
@@ -51,7 +54,26 @@ func (s *Store) IndexMeta(index string) IndexMeta {
 	return m
 }
 
-func readMeta(b Bucket, index string) IndexMeta {
+// IndexMappings returns a snapshot of the stored index mapping declarations.
+func (s *Store) IndexMappings() map[string]json.RawMessage {
+	mappings := make(map[string]json.RawMessage)
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(metaBucket))
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(key, value []byte) error {
+			var meta IndexMeta
+			if json.Unmarshal(value, &meta) == nil && len(meta.Mappings) != 0 {
+				mappings[string(key)] = meta.Mappings
+			}
+			return nil
+		})
+	})
+	return mappings
+}
+
+func readMeta(b *bolt.Bucket, index string) IndexMeta {
 	var m IndexMeta
 	if v := b.Get([]byte(index)); v != nil {
 		_ = json.Unmarshal(v, &m)
@@ -81,7 +103,7 @@ func (s *Store) AliasesOf(index string) []string {
 // CloneIndex copies all documents from src into a new dst bucket (migration's
 // CLONE_TEMP_TO_TARGET). A missing/empty src yields an empty dst.
 func (s *Store) CloneIndex(src, dst string) error {
-	if err := s.engine.Update(func(tx Tx) error {
+	if err := s.db.Update(func(tx *bolt.Tx) error {
 		db, err := tx.CreateBucketIfNotExists([]byte(dst))
 		if err != nil {
 			return err
@@ -101,7 +123,7 @@ func (s *Store) CloneIndex(src, dst string) error {
 // the number copied. dst is created if absent; a missing src copies nothing.
 func (s *Store) CopyDocs(src, dst string) (int, error) {
 	n := 0
-	err := s.engine.Update(func(tx Tx) error {
+	err := s.db.Update(func(tx *bolt.Tx) error {
 		sb := tx.Bucket([]byte(src))
 		if sb == nil {
 			return nil

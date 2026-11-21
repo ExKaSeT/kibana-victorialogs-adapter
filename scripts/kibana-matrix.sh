@@ -1,28 +1,26 @@
 #!/bin/sh
-# kibana-matrix.sh — boot each Kibana version against the proxy and smoke-test
-# boot + data view + a Discover-style search. One row at a time; the stack is
-# torn down (-v) between rows so versions don't interfere.
+# Smoke-test Kibana startup and adapter search for each version pair. The
+# test stack is torn down with its volumes between rows.
 #
 # Usage:
-#   sh scripts/kibana-matrix.sh                 # default rows (see below)
+#   sh scripts/kibana-matrix.sh                 # recommended pair, 8.19.25
 #   MATRIX_ROWS="8.17.0=8.17.0" sh scripts/kibana-matrix.sh
 #
-# Each row is KIBANA_TAG=ES_VERSION. Output: one line per row appended to the
-# report; non-zero exit if any row errors unexpectedly.
+# Each row is KIBANA_TAG=ES_VERSION. The script exits nonzero on failure.
 set -u
 
 COMPOSE="docker/docker-compose.kibana-matrix.yml"
-ROWS="${MATRIX_ROWS:-7.17.28=7.17.28 8.17.0=8.17.0 ${KIBANA_8_LATEST:-8.19.0}=8.19.0 ${KIBANA_9_LATEST:-9.0.0}=9.0.0}"
+ROWS="${MATRIX_ROWS:-8.19.25=8.19.25}"
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-300}"
 
 log() { printf '%s\n' "$*"; }
 
-# Poll Kibana's /api/status until overall.state == "available" (or timeout).
+# Poll Kibana's /api/status until overall.level == "available" (or timeout).
 wait_boot() {
 	tag="$1"
 	deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
 	while [ "$(date +%s)" -lt "$deadline" ]; do
-		level=$(curl -sf "http://localhost:5601/api/status" 2>/dev/null \
+		level=$(curl -sf "http://127.0.0.1:${MATRIX_KIBANA_PORT:-5601}/api/status" 2>/dev/null \
 			| sed -n 's/.*"overall"[[:space:]]*:[[:space:]]*{[^}]*"level"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' \
 			| head -n1)
 		[ "$level" = "available" ] && return 0
@@ -35,13 +33,14 @@ wait_boot() {
 # Smoke: report the ES version the proxy advertises, then run a _search through
 # the proxy (the boot check above is the primary Kibana signal).
 smoke() {
-	es_reported=$(curl -sf "http://localhost:9200/" 2>/dev/null \
+	es_reported=$(curl -sf "http://127.0.0.1:${MATRIX_PROXY_PORT:-9200}/" 2>/dev/null \
 		| sed -n 's/.*"number"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
 	search_status=$(curl -sf -o /dev/null -w "%{http_code}" \
-		-X POST "http://localhost:9200/logs*/_search" \
+		-X POST "http://127.0.0.1:${MATRIX_PROXY_PORT:-9200}/logs*/_search" \
 		-H 'Content-Type: application/json' -d '{"size":0,"query":{"match_all":{}}}' 2>/dev/null \
-		|| echo "000")
+		|| true)
 	printf 'reported_es=%s search_http=%s' "$es_reported" "$search_status"
+	[ "$es_reported" = "$1" ] && [ "$search_status" = "200" ]
 }
 
 run_row() {
@@ -50,16 +49,19 @@ run_row() {
 	log "=== kibana:$tag  proxy_es:$esv ==="
 	KIBANA_TAG="$tag" ES_VERSION="$esv" docker compose -f "$COMPOSE" up -d --build >/dev/null 2>&1 || { log "  compose up failed"; return 1; }
 
+	result=0
 	if wait_boot "$tag"; then
 		boot="ok"
-		notes="$(smoke)"
+		notes="$(smoke "$esv")" || result=1
 	else
 		boot="FAIL"
-		notes="$(docker logs kibana-matrix-kibana 2>&1 | tail -n 3 | tr '\n' ' ')"
+		notes="$(docker compose -f "$COMPOSE" logs --tail=3 kibana 2>&1 | tr '\n' ' ')"
+		result=1
 	fi
 	log "| kibana=$tag | proxy_es=$esv | boot=$boot | $notes |"
 
-	docker compose -f "$COMPOSE" down -v >/dev/null 2>&1
+	docker compose -f "$COMPOSE" down -v >/dev/null 2>&1 || result=1
+	return "$result"
 }
 
 rc=0

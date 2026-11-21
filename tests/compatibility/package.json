@@ -1,0 +1,11 @@
+{
+  "name": "kibana-adapter-compatibility",
+  "private": true,
+  "dependencies": {
+    "playwright": "1.55.1"
+  },
+  "devDependencies": {
+    "typescript": "5.8.2",
+    "yaml": "2.7.1"
+  }
+}

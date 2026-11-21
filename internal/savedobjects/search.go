@@ -6,6 +6,8 @@ import (
 	"io"
 	"sort"
 	"strings"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 const defaultSearchSize = 10
@@ -88,7 +90,7 @@ func (s *Store) MatchHits(index string, query map[string]any) ([]Hit, error) {
 
 func (s *Store) collectHits(index string, matcher matcherFn) ([]Hit, error) {
 	var hits []Hit
-	err := s.engine.View(func(tx Tx) error {
+	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(index))
 		if b == nil {
 			return ErrNotFound
@@ -159,6 +161,8 @@ func compileQuery(q map[string]any) (matcherFn, error) {
 			return compileExists(raw)
 		case "match", "match_phrase":
 			return compileMatch(raw)
+		case "simple_query_string":
+			return compileIdentitySearch(raw)
 		default:
 			return nil, &unsupportedQueryError{kind: kind}
 		}

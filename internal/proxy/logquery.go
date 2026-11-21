@@ -1,18 +1,20 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/response"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/tenant"
+	"example.com/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/response"
+	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
 
 const (
@@ -42,10 +44,12 @@ const (
 func (p *Proxy) handleLogQuery(w http.ResponseWriter, r *http.Request) {
 	p.incBackendRequests(backendVL)
 
-	// Resolve the VL tenant from the request's index once; every backend
-	// call for this request inherits it via context.
-	if t, ok := p.tenants.Resolve(extractIndex(r.URL.Path)); ok {
-		r = r.WithContext(tenant.NewContext(r.Context(), t))
+	// A standalone search uses the URL index. Batch entries resolve their own
+	// index after the NDJSON header has been parsed.
+	if !isMSearch(r.URL.Path) {
+		if t, ok := p.tenants.Resolve(extractIndex(r.URL.Path)); ok {
+			r = r.WithContext(tenant.NewContext(r.Context(), t))
+		}
 	}
 
 	// ES|QL (POST /_query, /_query/async): translate the FROM/LIMIT subset (plus
@@ -62,7 +66,7 @@ func (p *Proxy) handleLogQuery(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true})
 			return
 		}
-		p.writeAsyncEnvelope(w, emptySearchResponse(), http.StatusOK)
+		p.writeAsyncEnvelope(w, logWireResponse(r, emptySearchResponse()), http.StatusOK)
 		return
 	}
 
@@ -117,6 +121,10 @@ type searchOutcome struct {
 // category (parse | unsupported) and ES error type. UnsupportedFeatureError is
 // the only typed case; everything else is a generic status_exception.
 func classifyTranslationErr(err error) (category, typ string) {
+	var valueErr *query.FieldValueError
+	if errors.As(err, &valueErr) {
+		return translationErrParse, valueErr.Type
+	}
 	var ufe *query.UnsupportedFeatureError
 	if errors.As(err, &ufe) {
 		return translationErrUnsupported, unsupportedFeatureType
@@ -140,24 +148,50 @@ func (p *Proxy) logUnsupported(r *http.Request, err error) {
 	)
 }
 
-func (p *Proxy) executeSearch(r *http.Request, body []byte) searchOutcome {
+func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) searchOutcome {
 	translationStart := time.Now()
+	page, err := parseLogPage(r, body)
+	if err != nil {
+		p.incTranslationErrors(translationErrParse)
+		return searchOutcome{status: http.StatusBadRequest, msg: err.Error(), typ: "illegal_argument_exception"}
+	}
+	if r.URL.Query().Get("scroll") != "" {
+		if page.from != 0 || len(page.after) > 0 || page.collapse != "" {
+			return searchOutcome{status: http.StatusBadRequest, msg: "scroll cannot be combined with from, search_after or collapse", typ: "illegal_argument_exception"}
+		}
+		// Legacy scroll continues by increasing timestamp, so its first page
+		// must still use the backend order it expects.
+		page.sort = nil
+	}
+	fieldTypes := p.logFieldTypes(index)
+	if page.requiresOrdering() {
+		applyLogSortMapping(fieldTypes, &page)
+		if err := validateLogCursor(page); err != nil {
+			return searchOutcome{status: http.StatusBadRequest, msg: err.Error(), typ: "illegal_argument_exception"}
+		}
+	}
 	stripped, tr, err := query.ExtractTimeRange(body)
 	if err != nil {
 		stripped = body
 	}
 	specs, _ := query.ParseAggs(stripped)
 
-	logsql, err := p.translator.Translate(stripped)
-	if err != nil {
-		// match_none short-circuits: answer an empty result without calling VL.
-		if errors.Is(err, query.ErrMatchNone) {
-			return searchOutcome{resp: emptySearchResponse(), status: http.StatusOK}
-		}
+	translator := p.logTranslatorWithFieldTypes(index, fieldTypes)
+	logsql, err := translator.Translate(stripped)
+	noMatches := errors.Is(err, query.ErrMatchNone)
+	if err != nil && !noMatches {
 		cat, typ := classifyTranslationErr(err)
 		p.incTranslationErrors(cat)
 		p.logUnsupported(r, err)
 		return searchOutcome{status: http.StatusBadRequest, msg: err.Error(), typ: typ}
+	}
+	if noMatches {
+		if len(specs) == 0 {
+			return searchOutcome{resp: emptySearchResponse(), status: http.StatusOK}
+		}
+		// Aggregations can still return buckets (for example, extended bounds
+		// and global aggregations) when there are no matching hits.
+		logsql = "NOT *"
 	}
 	p.observeTranslationDuration(queryTypeSearch, time.Since(translationStart))
 
@@ -165,12 +199,14 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte) searchOutcome {
 	// (VL sort by + limit). Nested/mixed top_hits falls through to BuildAggPlan,
 	// which rejects it with a typed unsupported_feature.
 	if th := topLevelTopHits(specs); th != nil {
-		return p.executeTopHits(r, logsql, tr, th, extractIndex(r.URL.Path))
+		return p.executeTopHits(r, logsql, tr, th, index)
 	}
 
 	// The agg plan is validated before any VL fetch: an unsupported agg fails
 	// the whole request — no partial results, no wasted backend roundtrip.
-	queries, annotated, err := query.BuildAggPlan(logsql, query.AggPlanOpts{Tr: p.translator, Start: tr.Start, End: tr.End}, specs)
+	queries, annotated, err := query.BuildAggPlan(logsql, query.AggPlanOpts{
+		Tr: translator, Start: tr.Start, End: tr.End, FieldTypes: fieldTypes,
+	}, specs)
 	if err != nil {
 		cat, typ := classifyTranslationErr(err)
 		p.incTranslationErrors(cat)
@@ -181,21 +217,56 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte) searchOutcome {
 	// Hits are capped at the ES "size" so VL only serializes one page; the true
 	// matching total is recovered via a separate count query. Aggregations run on
 	// the same (filtered) logsql so buckets respect the query.
-	resp, err := p.fetchHits(r.Context(), logsql, tr, parseSearchSize(body), extractIndex(r.URL.Path))
-	if err != nil {
-		p.incBackendErrors(backendVL)
-		return searchOutcome{status: http.StatusBadGateway, msg: err.Error()}
-	}
-	if trackTotalHits(body) {
-		resp.Hits.Total = response.ESTotal{Value: p.totalCount(r.Context(), logsql, tr), Relation: "eq"}
-	}
-	if len(queries) > 0 {
-		if err := p.attachAggregations(r, resp, queries, annotated, tr); err != nil {
+	resp := emptySearchResponse()
+	if !noMatches {
+		resp, err = p.fetchPage(r.Context(), logsql, tr, page, index)
+		if err != nil {
+			p.incBackendErrors(backendVL)
 			return searchOutcome{status: http.StatusBadGateway, msg: err.Error()}
 		}
-		p.attachNestedTopHits(r, resp.Aggs, annotated, logsql, tr, extractIndex(r.URL.Path))
+		applyHighlights(resp.Hits.Hits, body)
+		if trackTotalHits(body) {
+			if !page.requiresOrdering() || page.size == 0 {
+				resp.Hits.Total = response.ESTotal{Value: p.totalCount(r.Context(), logsql, tr), Relation: "eq"}
+			}
+		} else {
+			resp.Hits.Total.Value = len(resp.Hits.Hits)
+		}
+	}
+	if len(queries) > 0 {
+		if err := p.attachAggregations(r, resp, queries, annotated, tr, fieldTypes); err != nil {
+			if errors.Is(err, response.ErrDateHistogramBucketLimit) {
+				return searchOutcome{status: http.StatusBadRequest, msg: err.Error(), typ: "too_many_buckets_exception"}
+			}
+			return searchOutcome{status: http.StatusBadGateway, msg: err.Error()}
+		}
+		p.attachNestedTopHits(r, resp.Aggs, annotated, logsql, tr, index)
 	}
 	return searchOutcome{resp: resp, logsql: logsql, tr: tr, status: http.StatusOK}
+}
+
+func (p *Proxy) fetchPage(ctx context.Context, logsql string, tr query.TimeRange, page logPage, index string) (*response.ESSearchResponse, error) {
+	if page.size == 0 || !page.requiresOrdering() {
+		return p.fetchHits(ctx, logsql, tr, page.size, index)
+	}
+	body, err := p.vl.Query(ctx, logsql, tr.Start, tr.End, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	hits, total, err := orderLogHits(page, func(visit func(response.ESHit) error) error {
+		return response.ScanHits(body, index, visit)
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := emptySearchResponse()
+	result.Hits.Total.Value = total
+	result.Hits.Hits = hits
+	if len(hits) > 0 {
+		result.Hits.MaxScore = hits[0].Score
+	}
+	return result, nil
 }
 
 // fetchHits runs the translated logsql capped at size rows and formats it as an
@@ -210,18 +281,6 @@ func (p *Proxy) fetchHits(ctx context.Context, logsql string, tr query.TimeRange
 	}
 	defer vlBody.Close()
 	return response.Format(vlBody, index)
-}
-
-// parseSearchSize returns the request's "size", defaulting to ES's 10. A size of
-// 0 (ES convention for aggs/count-only) is honored so no hits are fetched.
-func parseSearchSize(body []byte) int {
-	var v struct {
-		Size *int `json:"size"`
-	}
-	if json.Unmarshal(body, &v) == nil && v.Size != nil && *v.Size >= 0 {
-		return *v.Size
-	}
-	return defaultSearchSize
 }
 
 // trackTotalHits reports whether the caller wants an exact hit total. ES tracks
@@ -265,14 +324,14 @@ func (p *Proxy) handleSearch(w http.ResponseWriter, r *http.Request, body []byte
 		p.handleStreamSearch(w, r, body)
 		return
 	}
-	out := p.executeSearch(r, body)
+	out := p.executeSearch(r, body, extractIndex(r.URL.Path))
 	if out.status != http.StatusOK {
 		writeTypedJSONError(w, out.status, out.typ, out.msg)
 		return
 	}
 	if scroll := r.URL.Query().Get("scroll"); scroll != "" && p.scrolls != nil {
-		size := parseSearchSize(body)
-		ctx := p.scrolls.New(out.logsql, out.tr.Start, out.tr.End, size)
+		page, _ := parseLogPage(r, body)
+		ctx := p.scrolls.New(out.logsql, out.tr.Start, out.tr.End, page.size)
 		out.resp.ScrollID = ctx.ID
 		// Seed the cursor with the maximum _time on the first page so the next
 		// continuation resumes just past it instead of re-reading page one.
@@ -280,7 +339,12 @@ func (p *Proxy) handleSearch(w http.ResponseWriter, r *http.Request, body []byte
 			p.scrolls.SetCursor(ctx.ID, last)
 		}
 	}
-	writeJSON(w, http.StatusOK, out.resp)
+	writeJSON(w, http.StatusOK, logWireResponse(r, out.resp))
+}
+
+func logWireResponse(r *http.Request, resp *response.ESSearchResponse) *response.ESSearchResponse {
+	resp.Hits.Total.AsInt = r.URL.Query().Get("rest_total_hits_as_int") == "true"
+	return resp
 }
 
 // shouldStream reports whether a search can bypass buffering: streaming is
@@ -293,7 +357,9 @@ func (p *Proxy) shouldStream(r *http.Request, body []byte) bool {
 	if specs, _ := query.ParseAggs(body); len(specs) > 0 {
 		return false
 	}
-	return parseSearchSize(body) >= p.streamThreshold
+	page, err := parseLogPage(r, body)
+	return err == nil && !page.requiresOrdering() && page.size >= p.streamThreshold &&
+		r.URL.Query().Get("rest_total_hits_as_int") != "true" && readHighlight(body) == nil
 }
 
 // handleStreamSearch translates and streams hits directly to the wire. The
@@ -305,7 +371,8 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 	if err != nil {
 		stripped = body
 	}
-	logsql, err := p.translator.Translate(stripped)
+	index := extractIndex(r.URL.Path)
+	logsql, err := p.logTranslator(index).Translate(stripped)
 	if err != nil {
 		if errors.Is(err, query.ErrMatchNone) {
 			writeJSON(w, http.StatusOK, emptySearchResponse())
@@ -321,7 +388,8 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 		total = &response.ESTotal{Value: p.totalCount(r.Context(), logsql, tr), Relation: "eq"}
 	}
 
-	vlBody, err := p.vl.Query(r.Context(), logsql, tr.Start, tr.End, parseSearchSize(body))
+	page, _ := parseLogPage(r, body)
+	vlBody, err := p.vl.Query(r.Context(), logsql, tr.Start, tr.End, page.size)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		writeJSONError(w, http.StatusBadGateway, err.Error())
@@ -330,7 +398,7 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 	defer vlBody.Close()
 
 	w.Header().Set("Content-Type", "application/json")
-	if _, err := response.StreamSearch(w, vlBody, extractIndex(r.URL.Path), total); err != nil {
+	if _, err := response.StreamSearch(w, vlBody, index, total); err != nil {
 		// The envelope is already on the wire; all we can do is log.
 		p.incBackendErrors(backendVL)
 		p.logger.Error("stream search", "error", err)
@@ -340,12 +408,12 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 // handleAsyncSearch runs the search synchronously and returns it wrapped in the
 // _async_search envelope (already complete), which is how Kibana Discover queries.
 func (p *Proxy) handleAsyncSearch(w http.ResponseWriter, r *http.Request, body []byte) {
-	out := p.executeSearch(r, body)
+	out := p.executeSearch(r, body, extractIndex(r.URL.Path))
 	if out.status != http.StatusOK {
 		writeTypedJSONError(w, out.status, out.typ, out.msg)
 		return
 	}
-	p.writeAsyncEnvelope(w, out.resp, http.StatusOK)
+	p.writeAsyncEnvelope(w, logWireResponse(r, out.resp), http.StatusOK)
 }
 
 func emptySearchResponse() *response.ESSearchResponse {
@@ -379,16 +447,20 @@ func (p *Proxy) writeParseError(w http.ResponseWriter, r *http.Request, err erro
 
 // attachAggregations executes a validated aggregation plan (one VL stats query
 // per bucket node) and merges the results into the ES response.
-func (p *Proxy) attachAggregations(r *http.Request, resp *response.ESSearchResponse, queries []query.AggQuery, annotated []query.AggSpec, tr query.TimeRange) error {
+func (p *Proxy) attachAggregations(r *http.Request, resp *response.ESSearchResponse, queries []query.AggQuery, annotated []query.AggSpec, tr query.TimeRange, fieldTypes map[string]string) error {
 	results := make(map[string][]response.AggRow, len(queries))
 	for _, q := range queries {
-		rows, ok := p.fetchAggRows(r, q.LogsQL, tr)
+		window := tr
+		if q.IgnoreTime {
+			window = query.TimeRange{}
+		}
+		rows, ok := p.fetchAggRows(r, q.LogsQL, window)
 		if !ok {
 			return fmt.Errorf("aggregation backend query failed")
 		}
 		results[q.Key()] = rows
 	}
-	aggs, err := response.FormatAggsMulti(results, toAggInfo(annotated))
+	aggs, err := response.FormatAggsMulti(results, toAggInfo(annotated, fieldTypes))
 	if err != nil {
 		return fmt.Errorf("format aggregations: %w", err)
 	}
@@ -410,7 +482,7 @@ func (p *Proxy) fetchAggRows(r *http.Request, logsql string, tr query.TimeRange)
 	return rows, true
 }
 
-func toAggInfo(specs []query.AggSpec) []response.AggSpecInfo {
+func toAggInfo(specs []query.AggSpec, fieldTypes map[string]string) []response.AggSpecInfo {
 	out := make([]response.AggSpecInfo, 0, len(specs))
 	for _, s := range specs {
 		out = append(out, response.AggSpecInfo{
@@ -418,8 +490,11 @@ func toAggInfo(specs []query.AggSpec) []response.AggSpecInfo {
 			Alias: s.Alias, GroupPart: s.GroupPart,
 			Size: s.Size, Percents: s.Percents,
 			Conds: s.Conds, CondLabels: s.CondLabels,
-			Raw:     s.Raw,
-			SubAggs: toAggInfo(s.SubAggs),
+			Raw:            s.Raw,
+			SubAggs:        toAggInfo(s.SubAggs, fieldTypes),
+			FieldType:      fieldTypes[s.Field],
+			DateHistogram:  s.DateHistogram,
+			CompositeTypes: s.CompositeTypes,
 		})
 	}
 	return out
@@ -449,7 +524,7 @@ func (p *Proxy) handleMSearch(w http.ResponseWriter, r *http.Request, body []byt
 	// Each msearch pair is: header line + body line.
 	responses := make([]any, 0, len(lines)/2)
 	for i := 0; i+1 < len(lines); i += 2 {
-		responses = append(responses, p.translateMSearchPair(r, lines[i+1]))
+		responses = append(responses, p.translateMSearchPair(r, lines[i], lines[i+1]))
 	}
 
 	// ES's _msearch contract is a single JSON document {"responses":[...]} with
@@ -462,12 +537,66 @@ func (p *Proxy) handleMSearch(w http.ResponseWriter, r *http.Request, body []byt
 // translateMSearchPair runs one _msearch pair through the same execution path
 // as a standalone _search (so it gains agg attachment and typed errors); the
 // result is an ES response on success or an msearchError entry on failure.
-func (p *Proxy) translateMSearchPair(r *http.Request, queryBody json.RawMessage) any {
-	out := p.executeSearch(r, []byte(queryBody))
+func (p *Proxy) translateMSearchPair(r *http.Request, header, body json.RawMessage) any {
+	indices, ignoreUnavailable, err := parseMSearchHeader(header, extractIndex(r.URL.Path))
+	if err != nil {
+		return msearchError(http.StatusBadRequest, "illegal_argument_exception", err.Error())
+	}
+	resolved, mapped := p.tenants.Resolve(indices[0])
+	for _, index := range indices[1:] {
+		other, ok := p.tenants.Resolve(index)
+		if other != resolved {
+			return msearchError(http.StatusBadRequest, unsupportedFeatureType, "msearch item spans VictoriaLogs tenants")
+		}
+		mapped = mapped || ok
+	}
+	if mapped {
+		r = r.WithContext(tenant.NewContext(r.Context(), resolved))
+	}
+	out := p.executeSearch(r, body, strings.Join(indices, ","))
 	if out.status != http.StatusOK {
 		return msearchError(out.status, out.typ, out.msg)
 	}
-	return out.resp
+	index := indices[0]
+	ignoreMissing, _ := strconv.ParseBool(r.URL.Query().Get("ignore_unavailable"))
+	if ignoreUnavailable != nil {
+		ignoreMissing = *ignoreUnavailable
+	}
+	if len(indices) == 1 && mapped && resolved != (tenant.Tenant{}) &&
+		out.resp.Hits.Total.Value == 0 && !ignoreMissing &&
+		index != defaultIndex && index != "_all" && !strings.ContainsAny(index, "*?[") {
+		exists, err := p.routedLogIndexExists(r.Context(), index)
+		if err != nil {
+			p.incBackendErrors(backendVL)
+			p.logger.Warn("check routed log index", "index", index, "error", err)
+			return msearchError(http.StatusBadGateway, "", "failed to check log index")
+		}
+		if !exists {
+			return msearchIndexNotFound(index)
+		}
+	}
+	return logWireResponse(r, out.resp)
+}
+
+// A tenant can have no data in the search window, or the query can filter out
+// every log. Check for any retained row independently of the search filters.
+func (p *Proxy) routedLogIndexExists(ctx context.Context, index string) (bool, error) {
+	if p.savedobjects != nil {
+		meta := p.savedobjects.Store.IndexMeta(index)
+		if meta.Declared || len(meta.Mappings) > 0 {
+			return true, nil
+		}
+	}
+	body, err := p.vl.Query(ctx, "* | fields _time", time.Time{}, time.Time{}, 1)
+	if err != nil {
+		return false, err
+	}
+	defer body.Close()
+	_, err = bufio.NewReader(body).ReadByte()
+	if errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (p *Proxy) handleScrollContinue(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -526,7 +655,7 @@ func (p *Proxy) handleScrollContinue(w http.ResponseWriter, r *http.Request, bod
 		p.scrolls.SetCursor(req.ScrollID, last)
 	}
 
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, logWireResponse(r, resp))
 }
 
 // maxHitTime returns the latest @timestamp among hits, or the zero time if none

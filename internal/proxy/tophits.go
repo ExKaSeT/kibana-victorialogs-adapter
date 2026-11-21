@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/response"
+	"example.com/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/response"
 )
 
 // topLevelTopHits returns the top_hits spec when the request has exactly one

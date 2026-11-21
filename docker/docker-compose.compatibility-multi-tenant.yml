@@ -1,0 +1,7 @@
+services:
+  adapter:
+    environment:
+      PROXY_TENANTS: "compat-tenant-a=35:1,compat-tenant-b=35:2"
+  checks:
+    environment:
+      COMPAT_PROFILE: multi-tenant

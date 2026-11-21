@@ -2,20 +2,22 @@ package savedobjects
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"net/http"
 	"strconv"
+
+	bolt "go.etcd.io/bbolt"
 )
 
-// Snapshot streams a consistent, restorable copy of the store to w. Returns
-// ErrSnapshotUnsupported for engines without snapshot capability.
+// Snapshot writes a consistent copy of the database from a read transaction.
 func (s *Store) Snapshot(w io.Writer) (int64, error) {
-	snap, ok := s.engine.(Snapshotter)
-	if !ok {
-		return 0, ErrSnapshotUnsupported
-	}
-	return snap.Snapshot(w)
+	var n int64
+	err := s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		n, err = tx.WriteTo(w)
+		return err
+	})
+	return n, err
 }
 
 // BackupHandler serves GET /_savedobjects/backup: a downloadable, restorable
@@ -29,11 +31,6 @@ func BackupHandler(s *Store) http.HandlerFunc {
 		}
 		var buf bytes.Buffer
 		if _, err := s.Snapshot(&buf); err != nil {
-			if errors.Is(err, ErrSnapshotUnsupported) {
-				writeErr(w, http.StatusNotImplemented, "snapshot_unsupported",
-					"configured store backend has no snapshot support; use its native tooling (e.g. etcdctl snapshot save)")
-				return
-			}
 			writeErr(w, http.StatusInternalServerError, "snapshot_failed", err.Error())
 			return
 		}

@@ -1,0 +1,11 @@
+services:
+  elasticsearch:
+    volumes:
+      - reference-search-data:/usr/share/elasticsearch/data
+  adapter:
+    volumes:
+      - candidate-saved-objects:/data
+
+volumes:
+  reference-search-data:
+  candidate-saved-objects:

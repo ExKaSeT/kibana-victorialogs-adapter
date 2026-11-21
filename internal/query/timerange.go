@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 )
 
 const timestampField = "@timestamp"
@@ -13,7 +14,7 @@ const timestampField = "@timestamp"
 // boolClauseKeys are the boolean-query subfields searched for nested @timestamp ranges.
 var boolClauseKeys = []string{"must", "filter"}
 
-// TimeRange holds the start/end window extracted from a @timestamp range clause.
+// TimeRange holds the inclusive start and exclusive end passed to VictoriaLogs.
 type TimeRange struct {
 	Start, End time.Time
 }
@@ -101,13 +102,22 @@ func stripBoolTimestamp(raw json.RawMessage) (json.RawMessage, TimeRange, error)
 		kept := make([]json.RawMessage, 0, len(items))
 		var found TimeRange
 		for _, it := range items {
+			// Keep additional ranges inside the query so their original Boolean
+			// scope and intersection also apply when the windows do not overlap.
+			if !found.IsZero() {
+				kept = append(kept, it)
+				continue
+			}
 			sub, tr, _ := stripTimestampRange(it)
 			if !tr.IsZero() {
 				found = tr
 			}
-			// A clause whose only content was the @timestamp range is now {} —
-			// drop it so the parser doesn't choke on an empty clause object.
+			// Keep the required clause's presence for minimum_should_match
+			// after moving its time predicate to the backend window.
 			if isEmptyObject(sub) {
+				if !tr.IsZero() && (len(obj["should"]) > 0 || len(obj["minimum_should_match"]) > 0 || len(obj["adjust_pure_negative"]) > 0) {
+					kept = append(kept, json.RawMessage(`{"match_all":{}}`))
+				}
 				continue
 			}
 			kept = append(kept, sub)
@@ -121,25 +131,76 @@ func stripBoolTimestamp(raw json.RawMessage) (json.RawMessage, TimeRange, error)
 }
 
 func parseRangeWindow(cond map[string]any) TimeRange {
+	zone, ok := cond["time_zone"].(string)
+	if cond["time_zone"] != nil && !ok {
+		return TimeRange{}
+	}
+	loc, err := timestampLocation(zone)
+	if err != nil {
+		return TimeRange{}
+	}
 	var tr TimeRange
 	for op, v := range cond {
-		t := parseTimeValue(fmt.Sprint(v))
-		switch strings.ToLower(op) {
-		case "gte", "gt":
-			tr.Start = t
-		case "lte", "lt":
-			tr.End = t
+		if op == "format" || op == "time_zone" {
+			continue
 		}
+		t := parseTimeValue(fmt.Sprint(v), op, loc)
+		if t.IsZero() {
+			return TimeRange{}
+		}
+		switch op {
+		case "gte", "gt":
+			if op == "gt" {
+				t = t.Add(time.Nanosecond)
+			}
+			if t.After(tr.Start) {
+				tr.Start = t
+			}
+		case "lte", "lt":
+			if op == "lte" {
+				t = t.Add(time.Nanosecond)
+			}
+			if tr.End.IsZero() || t.Before(tr.End) {
+				tr.End = t
+			}
+		default:
+			return TimeRange{}
+		}
+	}
+	if !tr.End.IsZero() && !tr.Start.Before(tr.End) {
+		return TimeRange{}
 	}
 	return tr
 }
 
-func parseTimeValue(s string) time.Time {
+func timestampLocation(zone string) (*time.Location, error) {
+	if zone == "" {
+		return time.UTC, nil
+	}
+	if len(zone) == 6 && (zone[0] == '+' || zone[0] == '-') {
+		if t, err := time.Parse(time.RFC3339, "2000-01-01T00:00:00"+zone); err == nil {
+			_, seconds := t.Zone()
+			return time.FixedZone(zone, seconds), nil
+		}
+	}
+	return time.LoadLocation(zone)
+}
+
+func parseTimeValue(s, op string, loc *time.Location) time.Time {
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t
 	}
 	if strings.HasPrefix(s, "now") {
 		return parseRelative(s)
+	}
+	if t, err := time.ParseInLocation("2006-01-02T15:04:05", s, loc); err == nil {
+		return t
+	}
+	if t, err := time.ParseInLocation(time.DateOnly, s, loc); err == nil {
+		if op == "gt" || op == "lte" {
+			return t.AddDate(0, 0, 1).Add(-time.Nanosecond)
+		}
+		return t
 	}
 	return time.Time{}
 }

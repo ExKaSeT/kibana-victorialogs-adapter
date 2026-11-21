@@ -22,22 +22,27 @@ type RangeCondition struct {
 
 type RangeNode struct {
 	Field      string
+	TimeZone   string
+	Format     string
 	Conditions []RangeCondition
 }
 
 func (n *RangeNode) NodeType() string { return "range" }
 
 type BoolNode struct {
-	Must    []ASTNode
-	Filter  []ASTNode
-	Should  []ASTNode
-	MustNot []ASTNode
+	Must                []ASTNode
+	Filter              []ASTNode
+	Should              []ASTNode
+	MustNot             []ASTNode
+	MinimumShouldMatch  int
+	DisablePureNegative bool
 }
 
 func (n *BoolNode) NodeType() string { return "bool" }
 
 type QueryStringNode struct {
-	Query string
+	Query  string
+	Fields []string
 }
 
 func (n *QueryStringNode) NodeType() string { return "query_string" }

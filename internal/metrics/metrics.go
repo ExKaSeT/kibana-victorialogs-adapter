@@ -18,7 +18,6 @@ type Metrics struct {
 	TranslationDuration *prometheus.HistogramVec
 
 	ActiveConnections prometheus.Gauge
-	RateLimitedTotal  prometheus.Counter
 
 	gatherer prometheus.Gatherer
 }
@@ -55,10 +54,6 @@ func NewWithRegisterer(reg prometheus.Registerer) (*Metrics, error) {
 			Name: "kibana_proxy_active_connections",
 			Help: "Number of currently active connections.",
 		}),
-		RateLimitedTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "kibana_proxy_rate_limited_total",
-			Help: "Total number of requests rejected by the per-IP rate limiter.",
-		}),
 	}
 
 	collectors := []prometheus.Collector{
@@ -70,7 +65,6 @@ func NewWithRegisterer(reg prometheus.Registerer) (*Metrics, error) {
 		m.RequestDuration,
 		m.TranslationDuration,
 		m.ActiveConnections,
-		m.RateLimitedTotal,
 	}
 
 	for _, c := range collectors {

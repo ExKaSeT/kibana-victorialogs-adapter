@@ -2,16 +2,19 @@ package metadata
 
 import "net/http"
 
-func (r *Registry) mapping(w http.ResponseWriter, _ *http.Request) error {
-	properties := r.cachedProperties()
-
-	result := make(map[string]any, len(r.streams))
-	for _, stream := range r.streams {
-		result[stream] = map[string]any{
-			"mappings": map[string]any{"properties": properties},
+func (r *Registry) mapping(w http.ResponseWriter, req *http.Request) error {
+	selector := metadataIndexSelector(req.URL.Path, "/_mapping")
+	mappings := r.declaredMappings(selector)
+	result := make(map[string]any, len(mappings))
+	for index, mapping := range mappings {
+		result[index] = map[string]any{"mappings": mapping}
+	}
+	if streams := r.unmappedStreams(selector, mappings); len(streams) > 0 {
+		properties := r.cachedProperties()
+		for _, stream := range streams {
+			result[stream] = map[string]any{"mappings": map[string]any{"properties": properties}}
 		}
 	}
-
 	writeJSON(w, http.StatusOK, result)
 	return nil
 }

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/query"
 )
 
 // esqlEval is a parsed `EVAL alias = expression` clause; expr is evaluated per

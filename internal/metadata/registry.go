@@ -5,15 +5,15 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/cache"
+	"example.com/kibana-victorialogs-adapter/internal/cache"
 )
 
 const (
-	defaultVersion = "8.17.0"
+	defaultVersion = "8.19.25"
 	defaultStream  = "logs"
 
 	// clusterUUID is a stable synthetic identifier reported to ES clients.
-	clusterUUID = "kibana-victorialogs-adapter0"
+	clusterUUID = "victorialogs-adapter0"
 	// luceneVersion paired with defaultVersion; ES clients read it from the root info.
 	luceneVersion = "9.12.0"
 )
@@ -26,19 +26,21 @@ type AliasConfig map[string][]string
 
 // Registry holds stubbed endpoint handlers.
 type Registry struct {
-	handlers map[string]StubHandler
-	cache    *cache.FieldCache
-	aliases  AliasConfig
-	streams  []string
-	version  string
+	handlers      map[string]StubHandler
+	cache         *cache.FieldCache
+	aliases       AliasConfig
+	streams       []string
+	version       string
+	indexMappings func() map[string]json.RawMessage
 }
 
 // RegistryConfig holds configuration for creating a Registry.
 type RegistryConfig struct {
-	Cache   *cache.FieldCache
-	Aliases AliasConfig
-	Streams []string
-	Version string
+	Cache         *cache.FieldCache
+	Aliases       AliasConfig
+	Streams       []string
+	Version       string
+	IndexMappings func() map[string]json.RawMessage
 }
 
 // NewRegistry creates a stub registry with all metadata endpoint handlers.
@@ -54,11 +56,12 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 	}
 
 	r := &Registry{
-		handlers: make(map[string]StubHandler),
-		cache:    cfg.Cache,
-		aliases:  cfg.Aliases,
-		streams:  cfg.Streams,
-		version:  cfg.Version,
+		handlers:      make(map[string]StubHandler),
+		cache:         cfg.Cache,
+		aliases:       cfg.Aliases,
+		streams:       cfg.Streams,
+		version:       cfg.Version,
+		indexMappings: cfg.IndexMappings,
 	}
 	r.registerDefaults()
 	return r

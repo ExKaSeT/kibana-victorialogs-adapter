@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/tenant"
+	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
 
 const vlQueryPath = "/select/logsql/query"
@@ -31,10 +31,10 @@ func NewVL(vlURL string) *VLBackend {
 func (b *VLBackend) Query(ctx context.Context, logsql string, start, end time.Time, limit int) (io.ReadCloser, error) {
 	q := url.Values{"query": {logsql}}
 	if !start.IsZero() {
-		q.Set("start", start.Format(time.RFC3339))
+		q.Set("start", start.Format(time.RFC3339Nano))
 	}
 	if !end.IsZero() {
-		q.Set("end", end.Format(time.RFC3339))
+		q.Set("end", end.Format(time.RFC3339Nano))
 	}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))

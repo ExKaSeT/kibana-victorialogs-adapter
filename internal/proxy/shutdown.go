@@ -2,12 +2,10 @@ package proxy
 
 import (
 	"context"
-	"log/slog"
+	"errors"
+	"net"
 	"net/http"
-	"os"
-	"os/signal"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -19,28 +17,22 @@ type ShutdownGate struct{ shuttingDown atomic.Bool }
 func (g *ShutdownGate) Begin()       { g.shuttingDown.Store(true) }
 func (g *ShutdownGate) Active() bool { return g.shuttingDown.Load() }
 
-// AwaitSignal blocks until SIGTERM/SIGINT, then drains the server within drainTimeout.
-func AwaitSignal(srv *http.Server, gate *ShutdownGate, onShutdown func(context.Context) error, logger *slog.Logger) {
-	waitForSignal()
-	logger.Info("shutdown signal received")
+// Serve returns after the listener fails or the shutdown signal's context
+// is canceled and pending HTTP requests have drained.
+func Serve(ctx context.Context, srv *http.Server, ln net.Listener, gate *ShutdownGate) error {
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+
+	var serveErr error
+	select {
+	case serveErr = <-done:
+	case <-ctx.Done():
+	}
 	gate.Begin()
-
-	ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	drain, cancel := context.WithTimeout(context.Background(), drainTimeout)
 	defer cancel()
-
-	if err := srv.Shutdown(ctx); err != nil {
-		logger.Error("http shutdown", "error", err)
+	if err := srv.Shutdown(drain); err != nil {
+		return errors.Join(serveErr, err, srv.Close())
 	}
-	if onShutdown == nil {
-		return
-	}
-	if err := onShutdown(ctx); err != nil {
-		logger.Error("resource shutdown", "error", err)
-	}
-}
-
-func waitForSignal() {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	<-sig
+	return serveErr
 }

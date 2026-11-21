@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/query"
 )
 
 // translateESQLWhere parses an ES|QL WHERE condition (a bounded subset) and

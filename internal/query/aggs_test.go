@@ -1,11 +1,32 @@
 package query
 
 import (
+	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestCompositePlanPreservesCursorAndRawTuples(t *testing.T) {
+	specs, err := ParseAggs([]byte(`{"aggs":{"c":{"composite":{"size":2,"sources":[{"seq":{"terms":{"field":"row"}}}],"after":{"seq":9007199254740993}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries, annotated, err := BuildAggPlan("*", AggPlanOpts{FieldTypes: map[string]string{"row": "long"}}, specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := annotated[0].Raw["after"].(map[string]any)
+	if after["seq"] != json.Number("9007199254740993") || annotated[0].CompositeTypes["row"] != "long" {
+		t.Fatalf("cursor = %#v, composite types = %#v", after, annotated[0].CompositeTypes)
+	}
+	const want = `* | stats by ("row") count() as count`
+	if len(queries) != 1 || queries[0].LogsQL != want {
+		t.Fatalf("queries = %#v, want %q", queries, want)
+	}
+}
 
 func TestParseAggs_NestedDateHistogramTerms(t *testing.T) {
 	body := []byte(`{
@@ -89,12 +110,37 @@ func TestBuildAggPlan_SingleTerms(t *testing.T) {
 	if len(queries) != 1 {
 		t.Fatalf("queries = %+v, want 1", queries)
 	}
-	want := `* | stats by (level) count() as count | sort by (count desc) limit 5`
+	want := `* | stats by (level) count() as count`
 	if queries[0].LogsQL != want {
 		t.Errorf("logsql = %q, want %q", queries[0].LogsQL, want)
 	}
 	if queries[0].Key() != "level" {
 		t.Errorf("key = %q, want level", queries[0].Key())
+	}
+}
+
+func TestBuildAggPlan_ZeroCountTermsUseUnfilteredKeyUniverse(t *testing.T) {
+	specs, err := ParseAggs([]byte(`{"aggs":{
+		"a":{"terms":{"field":"level","min_doc_count":0}},
+		"b":{"terms":{"field":"level","min_doc_count":0}},
+		"c":{"terms":{"field":"service","min_doc_count":2}}
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries, _ := planQueries(t, "service:error", specs)
+	if len(queries) != 3 {
+		t.Fatalf("queries = %+v, want two filtered stats and one unfiltered key universe", queries)
+	}
+	universe := queries[1]
+	if universe.Key() != "level|"+termsUniverseDisc || !universe.IgnoreTime ||
+		universe.LogsQL != "* | stats by (level) count() as count" {
+		t.Errorf("unexpected key universe: %+v", universe)
+	}
+	for _, i := range []int{0, 2} {
+		if queries[i].IgnoreTime || !strings.HasPrefix(queries[i].LogsQL, "service:error |") {
+			t.Errorf("expected request filters on main query: %+v", queries[i])
+		}
 	}
 }
 
@@ -133,6 +179,48 @@ func TestBuildAggPlan_NestedWithMetrics(t *testing.T) {
 	}
 	if got := annotated[0].GroupPart; got != "_time:1h" {
 		t.Errorf("group part = %q, want _time:1h", got)
+	}
+}
+
+func TestBuildAggPlan_DateHistogramWithMetricInAbidjan(t *testing.T) {
+	for _, tc := range []struct {
+		name, interval string
+		start, end     time.Time
+		wantNative     bool
+	}{
+		{"Lens dashboard window", "30m", time.Date(2026, 1, 22, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 23, 0, 0, 0, 0, time.UTC), true},
+		{"Lens custom window", "12h", time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC), true},
+		{"window crosses historical transition", "30m", time.Date(1912, 1, 1, 0, 10, 0, 0, time.UTC), time.Date(1912, 1, 1, 1, 0, 0, 0, time.UTC), false},
+		{"first bucket crosses historical transition", "30m", time.Date(1912, 1, 1, 0, 20, 0, 0, time.UTC), time.Date(1912, 1, 1, 1, 0, 0, 0, time.UTC), false},
+		{"first bucket starts after historical transition", "30m", time.Date(1912, 1, 1, 0, 30, 0, 0, time.UTC), time.Date(1912, 1, 1, 1, 0, 0, 0, time.UTC), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			specs := []AggSpec{{
+				Name: "by_ip", Kind: "terms", Field: "ip", Size: 3,
+				SubAggs: []AggSpec{{
+					Name: "over_time", Kind: "date_histogram", Field: "@timestamp", Interval: tc.interval,
+					Raw:     map[string]any{"fixed_interval": tc.interval, "time_zone": "Africa/Abidjan"},
+					SubAggs: []AggSpec{{Name: "mean_bytes", Kind: "avg", Field: "bytes"}},
+				}},
+			}}
+			queries, annotated, err := BuildAggPlan("*", AggPlanOpts{Start: tc.start, End: tc.end}, specs)
+			if !tc.wantNative {
+				var unsupported *UnsupportedFeatureError
+				if !errors.As(err, &unsupported) || unsupported.Feature != "date_histogram" {
+					t.Fatalf("expected unsupported date histogram, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := annotated[0].SubAggs[0].GroupPart; got != "_time:"+tc.interval {
+				t.Fatalf("date histogram group = %q, want _time:%s", got, tc.interval)
+			}
+			if len(queries) != 2 || !strings.Contains(queries[1].LogsQL, "avg(bytes)") {
+				t.Fatalf("expected a grouped average query, got %+v", queries)
+			}
+		})
 	}
 }
 
@@ -203,9 +291,9 @@ func TestAggPlanCoverage(t *testing.T) {
 		{"missing", "*", `{"m":{"missing":{"field":"host"}}}`, []string{`(*) AND (-host:*) | stats count()`}, ""},
 		{"date_range", "*", `{"d":{"date_range":{"field":"@timestamp","ranges":[{"from":"2026-01-01T00:00:00Z"}]}}}`, []string{`_time:>=2026-01-01T00:00:00Z`}, ""},
 		{"nested filter and", "*", `{"f":{"filter":{"term":{"a":"b"}},"aggs":{"g":{"filter":{"term":{"c":"d"}}}}}}`, []string{`(*) AND (a:b AND c:d) | stats count()`}, ""},
-		{"ip_range", "*", `{"i":{"ip_range":{"field":"ip","ranges":[{"to":"10.0.0.9","from":"10.0.0.1"}]}}}`, []string{`ip:ipv4_range("10.0.0.1","10.0.0.9")`}, ""},
+		{"ip_range", "*", `{"i":{"ip_range":{"field":"ip","ranges":[{"to":"192.0.2.9","from":"192.0.2.1"}]}}}`, []string{`ip:ipv4_range("192.0.2.1","192.0.2.9")`}, ""},
 		{"multi_terms", "*", `{"m":{"multi_terms":{"terms":[{"field":"a"},{"field":"b"}]}}}`, []string{`stats by (a, b)`}, ""},
-		{"composite_after", "*", `{"c":{"composite":{"size":2,"sources":[{"s1":{"terms":{"field":"a"}}},{"s2":{"terms":{"field":"b"}}}],"after":{"s1":"x","s2":"y"}}}}`, []string{`a:>"x" OR (a:="x" AND b:>"y")`, `sort by (a, b) limit 2`}, ""},
+		{"composite_after", "*", `{"c":{"composite":{"size":2,"sources":[{"s1":{"terms":{"field":"a"}}},{"s2":{"terms":{"field":"b"}}}],"after":{"s1":"x","s2":"y"}}}}`, []string{`* | stats by ("a", "b") count() as count`}, ""},
 		{"auto_date_histogram", "*", `{"d":{"auto_date_histogram":{"field":"@timestamp","buckets":60}}}`, []string{`_time:1m`}, ""},
 		{"global", "app:web", `{"g":{"global":{}}}`, []string{`* | stats count()`}, ""},
 		{"stats metric", "*", `{"s":{"stats":{"field":"duration"}}}`, []string{`count() as __m0_c, min(duration) as __m0_min, max(duration) as __m0_max, sum(duration) as __m0_sum, avg(duration) as __m0_avg`}, ""},

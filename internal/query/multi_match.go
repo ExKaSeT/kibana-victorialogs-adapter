@@ -10,11 +10,20 @@ import (
 // Field boosts (^N) are parsed and dropped — VL has no scoring. A single field
 // collapses to a bare MatchNode so it renders without grouping.
 func parseMultiMatch(data json.RawMessage) (ASTNode, error) {
-	q, fields, err := parseFieldsQuery(data, "multi_match")
-	if err != nil {
-		return nil, err
+	var obj struct {
+		Query    string   `json:"query"`
+		Fields   []string `json:"fields"`
+		Type     string   `json:"type"`
+		Operator string   `json:"operator"`
 	}
-	return matchAcrossFields(fields, q, ""), nil
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return nil, fmt.Errorf("parse multi_match: %w", err)
+	}
+	fields := unboostedFields(obj.Fields)
+	if len(fields) > 0 && obj.Type != "phrase" {
+		return matchAcrossFields(fields, obj.Query, obj.Operator), nil
+	}
+	return &multiMatchNode{fields: fields, text: obj.Query, phrase: obj.Type == "phrase", operator: obj.Operator}, nil
 }
 
 // parseCombinedFields builds match-and nodes across fields: every term must
@@ -51,16 +60,21 @@ func parseFieldsQuery(data json.RawMessage, queryType string) (string, []string,
 	if err := json.Unmarshal(data, &obj); err != nil {
 		return "", nil, fmt.Errorf("parse %s query: %w", queryType, err)
 	}
-	fields := make([]string, 0, len(obj.Fields))
-	for _, f := range obj.Fields {
-		if v := stripBoost(f); v != "" {
-			fields = append(fields, v)
-		}
-	}
+	fields := unboostedFields(obj.Fields)
 	if len(fields) == 0 {
 		return "", nil, fmt.Errorf("%s requires at least one field", queryType)
 	}
 	return obj.Query, fields, nil
+}
+
+func unboostedFields(input []string) []string {
+	fields := make([]string, 0, len(input))
+	for _, f := range input {
+		if v := stripBoost(f); v != "" {
+			fields = append(fields, v)
+		}
+	}
+	return fields
 }
 
 func stripBoost(field string) string {
@@ -89,6 +103,9 @@ func parseSimpleQueryString(data json.RawMessage) (ASTNode, error) {
 	for _, tok := range tokenizeSQS(obj.Query) {
 		node.apply(tok, field)
 	}
+	if len(node.Must) > 0 && len(node.Should) > 0 {
+		node.MinimumShouldMatch = 1
+	}
 	return node, nil
 }
 
@@ -97,7 +114,7 @@ func (n *BoolNode) apply(t sqsToken, field string) {
 	var child ASTNode
 	switch {
 	case t.phrase:
-		child = &MatchPhraseNode{Field: field, Query: t.text}
+		child = &MatchNode{Field: field, Query: t.text, phrase: true}
 	case t.prefix:
 		child = &PrefixNode{Field: field, Prefix: t.text}
 	default:

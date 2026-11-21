@@ -2,7 +2,9 @@ package query
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -26,11 +28,23 @@ func (h *TermsHandler) Translate(node ASTNode) (string, error) {
 	if len(n.Values) == 0 {
 		return matchAllLogsQL, nil
 	}
-	quoted := make([]string, len(n.Values))
-	for i, v := range n.Values {
-		quoted[i] = `"` + v + `"`
+	quoted := make([]string, 0, len(n.Values))
+	includesEmpty := false
+	for _, v := range n.Values {
+		if v == "" {
+			includesEmpty = true
+			continue
+		}
+		quoted = append(quoted, strconv.Quote(v))
 	}
-	return fmt.Sprintf("%s:in(%s)", n.Field, strings.Join(quoted, ",")), nil
+	if len(quoted) == 0 {
+		return emptyValue(n.Field), nil
+	}
+	in := fmt.Sprintf("%s:in(%s)", n.Field, strings.Join(quoted, ","))
+	if includesEmpty {
+		return "(" + in + " OR " + emptyValue(n.Field) + ")", nil
+	}
+	return in, nil
 }
 
 // MatchNoneNode is the ES "match_none" query: matches no documents. The proxy
@@ -124,12 +138,18 @@ func (h *DisMaxHandler) Translate(node ASTNode) (string, error) {
 	parts := make([]string, 0, len(n.Queries))
 	for _, q := range n.Queries {
 		translated, err := h.registry.Translate(q)
+		if errors.Is(err, ErrMatchNone) {
+			continue
+		}
 		if err != nil {
 			return "", err
 		}
 		parts = append(parts, translated)
 	}
 	if len(parts) == 0 {
+		if len(n.Queries) > 0 {
+			return "", ErrMatchNone
+		}
 		return matchAllLogsQL, nil
 	}
 	return "(" + strings.Join(parts, " OR ") + ")", nil

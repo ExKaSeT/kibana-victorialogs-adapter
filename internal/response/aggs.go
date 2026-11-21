@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"example.com/kibana-victorialogs-adapter/internal/query"
 )
 
 const (
@@ -33,7 +36,9 @@ const (
 type ESAggregations map[string]any
 
 type ESAggBuckets struct {
-	Buckets []ESAggBucket `json:"buckets"`
+	Buckets                 []ESAggBucket `json:"buckets"`
+	DocCountErrorUpperBound *int64        `json:"doc_count_error_upper_bound,omitempty"`
+	SumOtherDocCount        *int64        `json:"sum_other_doc_count,omitempty"`
 }
 
 type ESAggBucket struct {
@@ -60,17 +65,20 @@ func (b ESAggBucket) MarshalJSON() ([]byte, error) {
 // AggSpecInfo is the agg-tree info the response formatter needs; it mirrors
 // query.AggSpec after plan annotation (aliases + group tokens).
 type AggSpecInfo struct {
+	DateHistogram     *query.DateHistogram
 	Name, Kind, Field string
+	FieldType         string
 	Alias             string
 	GroupPart         string
 	Size              int
 	Percents          []float64
 	// Conds/CondLabels are the per-bucket LogsQL filter and display key for a
 	// conditional bucket, in bucket order.
-	Conds      []string
-	CondLabels []string
-	Raw        map[string]any
-	SubAggs    []AggSpecInfo
+	Conds          []string
+	CondLabels     []string
+	CompositeTypes map[string]string
+	Raw            map[string]any
+	SubAggs        []AggSpecInfo
 }
 
 // AggRow is one VL stats result row.
@@ -112,6 +120,9 @@ func FormatAggsMulti(results map[string][]AggRow, specs []AggSpecInfo) (ESAggreg
 	for _, spec := range specs {
 		out[spec.Name] = formatAggNode(results, spec, nil, "", nil)
 	}
+	if err := dateHistogramError(out); err != nil {
+		return nil, err
+	}
 	applyPipelineAggs(out, specs)
 	return out, nil
 }
@@ -149,6 +160,9 @@ func formatAggNode(results map[string][]AggRow, spec AggSpecInfo, path []string,
 	}
 	parts := append(append([]string{}, path...), spec.GroupPart)
 	rows := matchingRows(results[discKey(parts, disc)], filter)
+	if spec.DateHistogram != nil {
+		return formatDateHistogram(results, spec, parts, disc, filter, rows)
+	}
 	return bucketize(results, spec, parts, disc, filter, rows)
 }
 
@@ -179,6 +193,7 @@ type aggBucketGroup struct {
 	num         float64
 	count       int64
 	first       map[string]any
+	numberKey   *big.Rat
 }
 
 func bucketize(results map[string][]AggRow, spec AggSpecInfo, parts []string, disc string, filter map[string]string, rows []AggRow) ESAggBuckets {
@@ -186,22 +201,27 @@ func bucketize(results map[string][]AggRow, spec AggSpecInfo, parts []string, di
 	groups := map[string]*aggBucketGroup{}
 	order := []string{}
 	for _, row := range rows {
-		raw := fmt.Sprint(row.Fields[keyField])
+		value := row.Fields[keyField]
+		if spec.Kind == aggKindTerms && spec.Raw["missing"] == nil && (value == nil || value == "") {
+			continue
+		}
+		raw := fmt.Sprint(value)
 		g := groups[raw]
 		if g == nil {
-			g = newBucketGroup(spec, raw, row.Fields[keyField])
+			g = newBucketGroup(spec, raw, value)
 			g.first = row.Fields
 			groups[raw] = g
 			order = append(order, raw)
 		}
 		g.count += row.Count
 	}
-	sortBucketGroups(spec, groups, order)
-	if spec.Kind == aggKindTerms && spec.Size > 0 && len(order) > spec.Size {
-		order = order[:spec.Size]
+	out := ESAggBuckets{}
+	if spec.Kind == aggKindTerms {
+		order = selectTerms(results, spec, groups, order, &out)
+	} else {
+		sortBucketGroups(spec, groups, order)
 	}
-
-	out := ESAggBuckets{Buckets: make([]ESAggBucket, 0, len(order))}
+	out.Buckets = make([]ESAggBucket, 0, len(order))
 	for _, raw := range order {
 		g := groups[raw]
 		bucket := ESAggBucket{Key: g.key, KeyAsString: g.keyAsString, DocCount: g.count}
@@ -241,6 +261,8 @@ func childAggs(results map[string][]AggRow, spec AggSpecInfo, parts []string, di
 func newBucketGroup(spec AggSpecInfo, raw string, val any) *aggBucketGroup {
 	g := &aggBucketGroup{raw: raw, key: val}
 	switch spec.Kind {
+	case aggKindTerms:
+		g.key, g.numberKey = termKey(raw, val, spec.FieldType)
 	case aggKindDateHist:
 		g.key, g.keyAsString, g.millis = timeBucketKey(val)
 	case aggKindHistogram:

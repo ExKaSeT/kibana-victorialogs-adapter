@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -41,6 +42,7 @@ var metricKinds = map[string]bool{
 type AggPlanOpts struct {
 	Tr         *Translator
 	Start, End time.Time
+	FieldTypes map[string]string
 }
 
 // AggSpec is a parsed aggregation request.
@@ -53,25 +55,28 @@ type AggSpec struct {
 	Percents []float64 // percentiles only
 	// Alias and GroupPart are assigned by BuildAggPlan: the VL result-column
 	// prefix for metric kinds, and the stats group-by token for bucket kinds.
-	Alias     string
-	GroupPart string
-	SubAggs   []AggSpec
+	Alias         string
+	GroupPart     string
+	SubAggs       []AggSpec
+	DateHistogram *DateHistogram
 	// Raw is the kind's raw params (filter clauses, ranges, composite sources),
 	// captured at parse time for the planner and formatter.
 	Raw map[string]any
 	// Conds/CondLabels are assigned by BuildAggPlan for conditional buckets:
 	// the per-bucket LogsQL filter and its display key, in bucket order.
-	Conds      []string
-	CondLabels []string
+	Conds          []string
+	CondLabels     []string
+	CompositeTypes map[string]string
 }
 
 // AggQuery is one VL stats pipeline of an aggregation plan, keyed by its
 // group-by parts (and a discriminator for conditional buckets). The response
 // formatter looks results up by the same key.
 type AggQuery struct {
-	Parts  []string
-	Disc   string
-	LogsQL string
+	Parts      []string
+	Disc       string
+	LogsQL     string
+	IgnoreTime bool
 }
 
 func (q AggQuery) Key() string {
@@ -140,11 +145,33 @@ func parseAggNode(name string, raw json.RawMessage) (AggSpec, bool, error) {
 		if err := json.Unmarshal(rawParams, &params); err != nil {
 			return AggSpec{}, false, err
 		}
+		if kind == "composite" && params["after"] != nil {
+			if err := preserveCompositeCursor(rawParams, params); err != nil {
+				return AggSpec{}, false, err
+			}
+		}
 		spec := parseAggSpec(name, kind, params)
 		spec.SubAggs = subAggs
 		return spec, true, nil
 	}
 	return AggSpec{}, false, nil
+}
+
+func preserveCompositeCursor(raw json.RawMessage, params map[string]any) error {
+	var cursor struct {
+		After json.RawMessage `json:"after"`
+	}
+	if err := json.Unmarshal(raw, &cursor); err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(cursor.After))
+	decoder.UseNumber()
+	var after map[string]any
+	if err := decoder.Decode(&after); err != nil {
+		return fmt.Errorf("parse composite after: %w", err)
+	}
+	params["after"] = after
+	return nil
 }
 
 func parseSubAggs(node map[string]json.RawMessage) ([]AggSpec, error) {
@@ -236,6 +263,7 @@ type aggDraft struct {
 	sortBy      string // group fields to sort by (composite); empty → count
 	sortDir     string // "asc", "desc", or "" (VL default)
 	ignoreBase  bool   // global agg: aggregate over all docs, ignoring the query
+	ignoreTime  bool
 	extraFilter string
 }
 
@@ -263,7 +291,13 @@ func (p *aggPlanner) walk(s AggSpec, path []string) (AggSpec, error) {
 	if isMultiBucket(s.Kind) {
 		return p.walkMulti(s, path)
 	}
-	token, err := groupToken(s)
+	var token string
+	var err error
+	if s.Kind == aggKindDateHistogram {
+		token, err = p.dateHistogramGroup(&s)
+	} else {
+		token, err = groupToken(s)
+	}
 	if err != nil {
 		return s, err
 	}
@@ -271,9 +305,8 @@ func (p *aggPlanner) walk(s AggSpec, path []string) (AggSpec, error) {
 	nodePath := append(append([]string{}, path...), token)
 	d := p.draft(nodePath)
 	d.extraFilter = strings.Join(p.condChain, " AND ")
-	if s.Kind == aggKindTerms && len(nodePath) == 1 && s.Size > 0 {
-		d.sortLimit = s.Size
-		d.sortDir = "desc"
+	if s.Kind == aggKindTerms && termsIncludeZeroCounts(s) {
+		p.planTermsUniverse(token)
 	}
 	for i := range s.SubAggs {
 		sub, err := p.walk(s.SubAggs[i], nodePath)
@@ -346,19 +379,30 @@ func (d *aggDraft) build(base string) AggQuery {
 			fmt.Fprintf(&sb, " | sort by (%s %s) limit %d", field, d.sortDir, d.sortLimit)
 		}
 	}
-	return AggQuery{Parts: d.parts, Disc: d.disc, LogsQL: sb.String()}
+	return AggQuery{Parts: d.parts, Disc: d.disc, LogsQL: sb.String(), IgnoreTime: d.ignoreTime}
+}
+
+const termsUniverseDisc = "$terms-zero"
+
+func termsIncludeZeroCounts(spec AggSpec) bool {
+	minimum, ok := spec.Raw["min_doc_count"].(float64)
+	return ok && minimum == 0
+}
+
+func (p *aggPlanner) planTermsUniverse(group string) {
+	parts := []string{group}
+	key := joinKey(parts, termsUniverseDisc)
+	if _, exists := p.drafts[key]; exists {
+		return
+	}
+	p.drafts[key] = &aggDraft{parts: parts, disc: termsUniverseDisc, ignoreBase: true, ignoreTime: true}
+	p.order = append(p.order, key)
 }
 
 func groupToken(s AggSpec) (string, error) {
 	switch s.Kind {
 	case aggKindTerms:
 		return s.Field, nil
-	case aggKindDateHistogram:
-		interval := s.Interval
-		if interval == "" {
-			interval = defaultHistogramInterval
-		}
-		return "_time:" + interval, nil
 	case aggKindHistogram:
 		if s.Interval == "" {
 			return "", fmt.Errorf("histogram agg %q requires an interval", s.Name)

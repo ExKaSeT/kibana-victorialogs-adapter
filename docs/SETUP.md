@@ -1,179 +1,61 @@
----
-title: "Setup — Kibana-VictoriaLogs Adapter"
-type: project-doc
-status: current
-last_checked: 2026-07-28
----
+# Running the adapter
 
-# Setup
+For the Docker deployment, provide one VictoriaLogs URL that the adapter container can reach. See the [verified versions](../README.md#tested-versions) and [Docker quick start](../README.md#run-with-docker).
 
-End-to-end guide for building, running, testing, and deploying the adapter. The
-adapter is a single Go binary — a Kibana / OpenSearch-Dashboards-compatible API
-gateway that translates Elasticsearch Query DSL to VictoriaLogs LogsQL and
-serves the saved-object / cluster-metadata surface Kibana needs to boot. See
-[architecture.md](architecture.md) for the system design and [API.md](API.md)
-for the request contract.
+## Configuration
 
-## Prerequisites
+Pass settings with Docker's `-e` or `--env-file` options. See the [environment example](../.env.example).
 
-| Tool | Version | Why |
+| Variable | Default | Purpose |
 |---|---|---|
-| Go | **1.26+** | Module declares `go 1.26` (raised by the etcd client dep). |
-| VictoriaLogs | **v1.52.0+** | The structured-error set is pinned to v1.52.0 (see [RFC.md](RFC.md#spike-findings--victorialogs-v1520-2026-07-23)); newer VL is expected to work and a re-spike unlocks features. |
-| Kibana | **8.x** (8.17 verified) | Must share the major and minor ≥ the reported ES minor (see [Kibana Version Support](RFC.md#kibana-version-support)). |
-| `golangci-lint` | latest | `make lint`. |
-| Docker / Compose | recent | Optional, for the local dev stack and the Kibana matrix harness. |
-| `etcd` (optional) | v3.5+ | Only when `PROXY_STORE=etcd` for multi-replica HA. |
-| `helm` / `kubectl` (optional) | recent | For Kubernetes deployment. |
+| `PROXY_VL_URL` | `http://localhost:9428` | VictoriaLogs endpoint |
+| `PROXY_ES_VERSION` | `8.19.25` | Elasticsearch version advertised to Kibana |
+| `PROXY_BOLT_PATH` | `./var/savedobjects.db` | Database path. The Docker image uses `/data/savedobjects.db`. |
+| `PROXY_LISTEN_ADDR`, `PROXY_PORT` | `0.0.0.0`, `9200` | Listener address and port |
+| `PROXY_LOG_LEVEL`, `PROXY_LOG_FORMAT` | `info`, `json` | `debug`/`info`/`warn`/`error` and `json` or `text` |
+| `PROXY_SCROLL_TTL` | `1m` | Scroll context TTL |
+| `PROXY_FIELD_CACHE_TTL`, `PROXY_FIELD_CACHE_MAX` | `60s`, `1000` | Field discovery cache TTL and field-name limit |
+| `PROXY_STREAM_THRESHOLD` | `1000` | Minimum requested size for eligible streaming searches. `0` disables streaming. |
+| `PROXY_TENANTS` | Unset | Optional index-pattern to tenant rules |
 
-No Elasticsearch / OpenSearch is required at any point.
+When upgrading from a YAML configuration, move the settings to environment variables and unset `PROXY_CONFIG`. Transfer the VictoriaLogs URL to `PROXY_VL_URL` and the database path inside the container to `PROXY_BOLT_PATH`. Use `PROXY_TENANTS` to transfer tenant rules. A nonempty `PROXY_CONFIG` prevents startup before the database opens.
 
-## Version Requirements
+Configure any required request limits at the reverse proxy and remove `PROXY_RATE_LIMIT_RPS` and `PROXY_RATE_LIMIT_BURST`. A nonempty value for either obsolete setting prevents startup.
 
-- **Go 1.26** — `go.mod` pins it; older toolchains fail to build the etcd client.
-- **VictoriaLogs** — LogsQL over `/select/logsql/*`. The structured-error matrix
-  in [RFC.md](RFC.md#query-coverage) is verified against **v1.52.0**; a VL
-  upgrade should trigger a re-spike of the capability table.
-- **Kibana** — pair `PROXY_ES_VERSION` to your Kibana: **share the major** and
-  **report a minor ≤ Kibana's minor**. Kibana 8.17 is the verified default;
-  other 8.x lines work after aligning `PROXY_ES_VERSION`. Kibana 7.17 is
-  unsupported (the Kibana 7.17 saved-object migration is not implemented).
+If VictoriaLogs and Kibana are containers on a shared user-defined Docker network, join the adapter to that network with `--network`. Use the VictoriaLogs container's DNS name in `PROXY_VL_URL` and the adapter's DNS name in Kibana's `elasticsearch.hosts`.
 
-## Build
+For several logical tenants on that VictoriaLogs endpoint, set `PROXY_TENANTS` to a comma-separated list such as `team-a-*=1:10,team-b-*=2:20`. The first matching pattern sets `AccountID` and `ProjectID`. Unmatched requests use the default tenant. Tenant rules route data requests. Restrict which indices and routes callers may use at the reverse proxy. See [Security](../SECURITY.md).
 
-```bash
-make build        # → bin/proxy
-go build ./...    # compile-check every package
-go vet ./...      # go vet
-make lint         # golangci-lint
+## Persistent storage
+
+Run one adapter per database. A fresh named volume mounted at `/data` inherits the directory ownership from the image. For a bind mount, grant UID/GID `1001:1001` write access to both the directory and the database file. Replace the README volume mount with the following argument, substituting your absolute host path.
+
+```sh
+--mount type=bind,source=/absolute/path/to/adapter-data,target=/data
 ```
 
-## Configure
+To move an existing bbolt installation, stop the writer before copying the file or download a consistent snapshot with `GET /_savedobjects/backup`. The host default is `./var/savedobjects.db`. Put a copy of the database in the mounted directory before starting the new container. To use a different filename or mount point, set `PROXY_BOLT_PATH` to its container path. When the file is absent, bbolt creates a new database. The restart test verifies reopening existing saved objects with Kibana 8.19.25. Cross-version upgrades need separate validation on a copy of the database.
 
-Two equivalent paths — env vars always override file values.
-
-**Env vars:** copy `.env.example` → `.env` and edit. The minimum is
-`PROXY_VL_URL` (your VictoriaLogs URL). The full table is in
-[README.md](../README.md#config) and [AGENTS.md](../AGENTS.md).
-
-**YAML:** set `PROXY_CONFIG=/path/to/config.yaml`. Reference file:
-`configs/config.yaml`.
-
-```yaml
-backends:
-  victorialogs:
-    url: "http://victorialogs:9428"
-store:
-  backend: bolt            # bolt | memory | etcd
-  # etcd_endpoints: ["http://etcd:2379"]
-search:
-  stream_threshold: 1000   # stream _search when size >= this; 0 disables
-# tenants:                 # index-pattern → VL tenant (first match wins)
-#   - index_pattern: "team1-*"
-#     account_id: 1
-#     project_id: 0
-```
-
-## Run
-
-```bash
-go run ./cmd/proxy                       # uses env / defaults
-PROXY_CONFIG=./configs/config.yaml \
-  ./bin/proxy                            # binary + YAML config
-```
-
-The proxy listens on `0.0.0.0:9200` by default (ES port) so a Kibana pointed at
-`http://adapter:9200` behaves as if it were Elasticsearch.
-
-Point Kibana at the adapter by setting `elasticsearch.hosts` to the adapter URL
-in `kibana.yml`. A fresh Kibana 8.17 boots standalone and reaches
-`overall: available` (196/196 plugins); Discover renders VictoriaLogs documents.
-
-## Test
-
-```bash
-make test                # unit tests
-go test -race ./...      # unit tests with the race detector (pre-commit gate)
-make test-integration    # + integration (build tag `integration`; needs VL + etcd)
-make openapi-lint        # redocly lint of docs/openapi.yaml
-```
-
-Pre-commit gate (all must pass):
-
-```bash
-gofmt -w ./... && golangci-lint run && go vet ./... && go test ./... -cover -race
-```
-
-The integration suite boots VictoriaLogs (+ etcd) via
-`docker/docker-compose.test.yml` and exercises the translator, aggregations,
-streaming, and the etcd engine against live backends.
-
-## Local Dev Stack
-
-```bash
-make docker-up           # VictoriaLogs + log generator + (optional) Kibana
-make docker-down
-```
-
-`docker/docker-compose.yml` brings up VictoriaLogs with bounded retention and a
-log generator; `docker/docker-compose.kibana-matrix.yml` + `scripts/kibana-matrix.sh`
-boot each Kibana tag against the proxy and smoke-test boot, data-view creation,
-a Discover-style search, and dashboard save.
-
-## Deploy
-
-### Docker
-
-`docker/Dockerfile` builds a static binary on `golang:1.26` and ships it on a
-minimal runtime image. `docker/Dockerfile.test` is the CI image.
-
-### Kubernetes (raw manifests)
-
-```bash
-kubectl apply -f deploy/kubernetes/    # namespace, configmap, deployment, service
-```
-
-### Helm
-
-```bash
-helm install kibana-adapter deploy/helm/ \
-  --set config.vlURL=http://victorialogs:9428 \
-  --set config.boltPath=/data/savedobjects.db \
-  --set config.esVersion=8.17.0
-```
-
-For HA, set `replicaCount > 1`, `config.storeBackend=etcd`, and
-`config.etcdEndpoints`. Persistent volume holds the BoltDB file when
-`persistence.enabled=true`. A Prometheus `ServiceMonitor` is optional.
-
-### TLS / Ingress
-
-TLS is terminated at the ingress / load balancer today; the adapter itself
-speaks plain HTTP. mTLS termination in the adapter is on the backlog.
+Legacy `PROXY_STORE=bolt` is accepted. Other nonempty `PROXY_STORE` values and any `PROXY_ETCD_ENDPOINTS` or `PROXY_ETCD_DIAL_TIMEOUT` setting prevent startup. If the previous deployment used another store, export saved objects from the old Kibana instance before switching and import them into the new instance.
 
 ## Operations
 
-| Action | How |
+| Endpoint | Behavior |
 |---|---|
-| Health (liveness) | `GET /health` |
-| Health (readiness, probes VL) | `GET /health/ready` |
-| Metrics (Prometheus) | `GET /metrics` |
-| Saved-object backup (consistent BoltDB snapshot) | `curl -o backup.db http://adapter:9200/_savedobjects/backup` (501 on non-bolt engines — use `etcdctl snapshot save` for etcd) |
-| OpenAPI spec | `GET /openapi.yaml` |
-| Tracing | Set `PROXY_OTLP_ENDPOINT` to an OTel collector OTLP/gRPC endpoint |
+| `GET /health` | Liveness |
+| `GET /health/ready` | Returns 200 when VictoriaLogs responds, or 503 when draining or the backend is unavailable |
+| `GET /metrics` | Prometheus exposition |
+| `GET /_savedobjects/backup` | Consistent bbolt snapshot named `savedobjects.db` |
+| `GET /openapi.yaml` | API contract |
 
-## Troubleshooting
+For a backup from the README deployment, run `curl --fail -o savedobjects-backup.db http://127.0.0.1:9200/_savedobjects/backup`. To check a restore, mount a copy in a separate test container and read a known saved object.
 
-| Symptom | Fix |
-|---|---|
-| Kibana refuses to connect / loops on setup | Version mismatch — align `PROXY_ES_VERSION` to Kibana (share major, ≤ minor). |
-| Kibana stuck on "Elasticsearch product check" | Confirm the adapter (not real ES) is reachable; the `X-Elastic-Product: Elasticsearch` header is set by the `proxy.ElasticProduct` middleware. |
-| Saved-object writes conflict under HA | BoltDB is single-writer — switch to `PROXY_STORE=etcd` for `replicas > 1`. |
-| `unsupported_feature` 400s | Expected — the translator refuses features with no LogsQL equivalent; see [RFC.md](RFC.md#query-coverage). |
+## Kibana Discover
 
-## References
+For Kibana running on the Docker host, set `elasticsearch.hosts: ["http://127.0.0.1:9200"]` with the README's port binding.
 
-- [architecture.md](architecture.md) — system design, data flows, scalability.
-- [API.md](API.md) — request contract and error model.
-- [RFC.md](RFC.md) — query/agg coverage matrix, Kibana version support, NFRs.
-- [roadmap.md](roadmap.md) — features and backlog.
+In Stack Management, create a data view for your log index pattern and select `@timestamp`. Open Discover in the data-view mode, select KQL, and choose a time range containing ingested logs. The adapter exposes VictoriaLogs `_time` as `@timestamp`. If rows are missing, check the time range, tenant rules, and backend connectivity.
+
+Use a logical mapping when KQL or Lens needs explicit types such as `date`, `long`, or `double`. Dynamic field discovery primarily reports field names with fallback types. When you need to distinguish an explicit empty string from a missing field, include the reserved `_kvl_empty_fields` metadata at ingestion. See the [API reference](API.md) for mapping and ingest examples.
+
+For network access across a trust boundary, configure TLS and authorization on the reverse proxy, including access to the backup endpoint. See [Security](../SECURITY.md).

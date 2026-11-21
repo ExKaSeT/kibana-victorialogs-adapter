@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/query"
 )
 
 // ES|QL (POST /_query, /_query/async) is a separate piped query language, not
@@ -199,6 +200,9 @@ func esqlBase(filter json.RawMessage, tr *query.Translator) (string, query.TimeR
 	wrapped := []byte(`{"query":` + string(filter) + `}`)
 	stripped, tr2, _ := query.ExtractTimeRange(wrapped)
 	base, err := tr.Translate(stripped)
+	if errors.Is(err, query.ErrMatchNone) {
+		return "NOT *", tr2
+	}
 	if err != nil || base == "" {
 		base = "*"
 	}

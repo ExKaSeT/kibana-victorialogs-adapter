@@ -3,35 +3,41 @@ info:
   title: kibana-victorialogs-adapter
   version: 0.1.0
   description: |
-    API gateway that lets Kibana use VictoriaLogs as its log backend — no
-    Elasticsearch required. This spec documents the Elasticsearch API surface the
-    proxy exposes, each path annotated with its real support status via the
-    `x-proxy-support` extension:
+    This adapter exposes a subset of the Elasticsearch API for Kibana.
+    The comparison suite used Kibana 8.19.25 on both stands,
+    Elasticsearch 8.19.25 on the reference stand, and VictoriaLogs v1.54.0
+    behind the adapter on the candidate stand. The tested profile covers
+    Classic Discover with a data view and KQL, Dashboards with saved searches,
+    and selected Lens visualizations. Deployments send logs directly to
+    VictoriaLogs and run Kibana against the adapter.
+
+    The `x-proxy-support` extension describes endpoint behavior:
 
     - `translated` — the ES request is translated to LogsQL and answered from VictoriaLogs.
+    - `partial` — the operation implements a limited subset of the ES API.
     - `stubbed` — answered by an in-process stub (metadata/security) so Kibana boots.
-    - `savedobjects` — served by the embedded saved-object store (bolt/memory/etcd).
+    - `metadata` — stored logical mappings/settings or field discovery.
+    - `savedobjects` — served by the embedded bbolt saved-object database.
     - `admin` — adapter operational endpoints (health, metrics, backup, this spec).
     - `unsupported` — the route is recognized but rejected with `400 unsupported_feature`.
 
-    Query and aggregation translation is documented in
-    [docs/RFC.md](RFC.md) (see "Query Coverage"); Kibana version pairing in
-    [docs/RFC.md](RFC.md) (see "Kibana Version Support").
+    See the [API reference](API.md) for query coverage, version pairing, and
+    limitations. Security probes are compatibility stubs. Enforce authentication
+    and authorization outside the adapter.
 
-    ## Unsupported ES API families
+    ## Unsupported query and aggregation features
 
-    The following ES families are recognized by the classifier but rejected as
-    `unsupported_feature` (they have no VictoriaLogs equivalent):
+    The translator rejects the following known features with `unsupported_feature`:
 
     - **Search/query:** `nested`, `has_child`/`has_parent`, `span_*`, `geo_*`,
       `more_like_this`, `script`/`script_score`, `percolate`, `distance_feature`,
       `rank_feature`, `pinned`, `knn`, `semantic`, `sparse_vector`,
       `text_expansion`, `weighted_tokens`, `intervals`, `terms_set`.
-    - **Aggregations:** `top_hits`, `nested`/`reverse_nested`/`children`/`parent`,
+    - **Aggregations:** `top_hits` under `date_histogram`, `nested`/`reverse_nested`/`children`/`parent`,
       `significant_terms`/`significant_text`, `geo_*`, `matrix_stats`,
       `string_stats`, `weighted_avg`, `median_absolute_deviation`, `t_test`,
       `rate`, `sampler`/`diversified_sampler`/`random_sampler`, `ip_prefix`,
-      `time_series`, `variable_width_histogram`, `boxplot`, `scripted_metric`,
+      `time_series`, `variable_width_histogram`, `boxplot`, `scripted_metric`, `top_metrics`,
       and script pipelines (`bucket_script`, `bucket_selector`, `moving_fn`,
       `bucket_correlation`, `bucket_count_ks_test`).
 servers:
@@ -45,7 +51,7 @@ tags:
   - name: SavedObjects
     description: Saved-object CRUD over the embedded store.
   - name: Metadata
-    description: Stubbed ES cluster metadata so Kibana boots.
+    description: Logical log index metadata and stubbed ES cluster information.
   - name: Security
     description: Stubbed auth/privilege probes.
   - name: Admin
@@ -56,19 +62,22 @@ paths:
       tags: [Metadata]
       summary: ES root info
       x-proxy-support: stubbed
-      x-proxy-notes: Reports the configured ES version (`PROXY_ES_VERSION`) and product headers so Kibana's version check passes.
+      x-proxy-notes: Reports the ES version from `PROXY_ES_VERSION` (default 8.19.25) and the Elasticsearch product header.
       responses:
-        '200': { description: ES info, $ref: '#/components/responses/OK' }
+        '200': { description: ES root info. }
   /{index}/_search:
     post:
       tags: [Search]
       summary: Search documents (translated to LogsQL)
       x-proxy-support: translated
       x-proxy-notes: >
-        Query DSL translated per docs/RFC.md (match family, terms,
+        Query DSL translated per docs/API.md (match family, terms,
         bool, range, wrappers, etc.); unsupported query types return 400
-        unsupported_feature. Aggregations attach one VL stats query per bucket;
-        size>=PROXY_STREAM_THRESHOLD streams.
+        unsupported_feature. Aggregations use grouped VictoriaLogs stats queries.
+        Supports scalar sort keys, from, size, search_after, and scalar collapse.
+        from + size is limited to 10000. A cursor requires from=0 and one value
+        per sort key. Collapse returns one hit per group. Plain hit requests may
+        stream at PROXY_STREAM_THRESHOLD.
       parameters:
         - $ref: '#/components/parameters/Index'
       requestBody:
@@ -77,6 +86,20 @@ paths:
         '200': { $ref: '#/components/responses/SearchOK' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '502': { $ref: '#/components/responses/BadGateway' }
+  /_msearch:
+    post:
+      tags: [Search]
+      summary: Multi-search with the index specified in each NDJSON header
+      x-proxy-support: translated
+      x-proxy-notes: >
+        An empty header uses the default logs selector. Items may target
+        different tenants of one VictoriaLogs instance. An item spanning
+        multiple tenants receives an independent HTTP 400 error in its result.
+      requestBody:
+        $ref: '#/components/requestBodies/MultiSearchBody'
+      responses:
+        '200': { $ref: '#/components/responses/MultiSearchOK' }
+        '400': { $ref: '#/components/responses/BadRequest' }
   /_search:
     post:
       tags: [Search]
@@ -89,22 +112,20 @@ paths:
       tags: [Search]
       summary: Multi-search (NDJSON header/body pairs)
       x-proxy-support: translated
-      x-proxy-notes: Each pair reuses the full _search path (agg attachment + typed per-entry errors). The request body is NDJSON header/body pairs; the response is a single application/json object {"responses":[...]} with one ES response object per pair.
+      x-proxy-notes: Each pair reuses indexed search execution. The URL index is the fallback for headers without an index.
       parameters:
         - $ref: '#/components/parameters/Index'
+      requestBody:
+        $ref: '#/components/requestBodies/MultiSearchBody'
       responses:
-        '200':
-          description: A single JSON object {"responses":[...]}; one ES response object per pair.
-          content:
-            application/json:
-              schema: { type: object }
+        '200': { $ref: '#/components/responses/MultiSearchOK' }
         '400': { $ref: '#/components/responses/BadRequest' }
   /{index}/_async_search:
     post:
       tags: [Search]
       summary: Async search (returned synchronously, wrapped)
       x-proxy-support: translated
-      x-proxy-notes: Executes synchronously and returns the result in the _async_search envelope (is_running=false).
+      x-proxy-notes: Executes synchronously and returns a completed envelope. The adapter does not retain the result for retrieval.
       parameters:
         - $ref: '#/components/parameters/Index'
       responses:
@@ -120,7 +141,7 @@ paths:
       summary: Async search status (stub)
       x-proxy-support: stubbed
       responses:
-        '200': { description: Completed async envelope. }
+        '200': { description: Completed async envelope with empty hits. }
     delete:
       tags: [Search]
       summary: Delete async search (stub)
@@ -135,11 +156,39 @@ paths:
       x-proxy-notes: Scroll contexts expire after PROXY_SCROLL_TTL (default 1m).
       responses:
         '200': { $ref: '#/components/responses/SearchOK' }
+  /_query:
+    post:
+      tags: [Search]
+      summary: ES|QL query subset
+      x-proxy-support: partial
+      x-proxy-notes: >
+        FROM is accepted as a label and does not scope the VictoriaLogs query.
+        Named parameters are unsupported. If translation of the request filter
+        fails, the filter can be dropped. This API does not provide isolation.
+      requestBody:
+        $ref: '#/components/requestBodies/ESQLBody'
+      responses:
+        '200': { description: ES|QL columns and values. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+  /_query/async:
+    post:
+      tags: [Search]
+      summary: ES|QL query subset in a completed async envelope
+      x-proxy-support: partial
+      x-proxy-notes: Same translation and filter limits as /_query. Executes synchronously.
+      requestBody:
+        $ref: '#/components/requestBodies/ESQLBody'
+      responses:
+        '200': { description: ES|QL columns and values in a completed async envelope. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '502': { $ref: '#/components/responses/BadGateway' }
   /_bulk:
     post:
       tags: [SavedObjects]
       summary: Bulk saved-object write
       x-proxy-support: savedobjects
+      x-proxy-notes: Send log ingestion directly to VictoriaLogs.
       responses:
         '200': { description: Bulk response. }
   /_mget:
@@ -149,13 +198,14 @@ paths:
       x-proxy-support: savedobjects
       responses:
         '200': { description: Multi-get response. }
-  /_pit:
+  /.kibana/_pit:
     post:
       tags: [SavedObjects]
       summary: Open a point-in-time
       x-proxy-support: savedobjects
       responses:
         '200': { description: PIT id. }
+  /_pit:
     delete:
       tags: [SavedObjects]
       summary: Release a point-in-time
@@ -181,23 +231,80 @@ paths:
       x-proxy-support: savedobjects
       responses:
         '200': { description: Task status stub. }
+  /{index}:
+    put:
+      tags: [Metadata]
+      summary: Declare a logical log index
+      x-proxy-support: metadata
+      x-proxy-notes: Persists mappings for field capabilities and typed queries and sorts. It does not create an index in VictoriaLogs.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mappings: { type: object }
+      responses:
+        '200': { description: Declaration acknowledged. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /{index}/_settings:
+    put:
+      tags: [Metadata]
+      summary: Set default fields for fieldless searches
+      x-proxy-support: metadata
+      x-proxy-notes: Persists the flat index.query.default_field setting. Other settings are acknowledged without applying them.
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                index.query.default_field:
+                  oneOf:
+                    - { type: string, nullable: true }
+                    - { type: array, items: { type: string } }
+      responses:
+        '200': { description: Settings acknowledged. }
+        '400': { $ref: '#/components/responses/BadRequest' }
   /{index}/_mapping:
     get:
       tags: [Metadata]
-      summary: Index mapping (stubbed)
-      x-proxy-support: stubbed
+      summary: Logical log index mappings
+      x-proxy-support: metadata
       parameters:
         - $ref: '#/components/parameters/Index'
       responses:
-        '200': { description: Stubbed mapping. }
+        '200': { description: Mappings for the matching indices. }
   /{index}/_field_caps:
     get:
       tags: [Metadata]
-      summary: Field capabilities (from VictoriaLogs)
-      x-proxy-support: translated
-      x-proxy-notes: Exposes VL fields via /select/logsql/field_names; _time is surfaced as @timestamp (date).
+      summary: Field capabilities by type and index
+      x-proxy-support: metadata
       parameters:
         - $ref: '#/components/parameters/Index'
+        - name: fields
+          in: query
+          description: Comma-separated field names or wildcard patterns.
+          schema: { type: string }
+      responses:
+        '200': { description: Field capabilities. }
+    post:
+      tags: [Metadata]
+      summary: Field capabilities for the requested fields
+      x-proxy-support: metadata
+      parameters:
+        - $ref: '#/components/parameters/Index'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                fields: { type: array, items: { type: string } }
       responses:
         '200': { description: Field capabilities. }
   /{index}/_stats:
@@ -273,7 +380,7 @@ paths:
       tags: [Security]
       summary: Has-privileges probe (stubbed)
       x-proxy-support: stubbed
-      x-proxy-notes: Returns all-true privileges so Kibana's UI is un gated.
+      x-proxy-notes: Returns all-true privileges for Kibana compatibility. It does not authorize requests.
       responses:
         '200': { description: All-true privileges. }
   /_cluster/health:
@@ -405,14 +512,14 @@ paths:
       tags: [Admin]
       summary: Saved-object backup snapshot
       x-proxy-support: admin
-      x-proxy-notes: Consistent BoltDB snapshot; 501 on non-bolt engines (use etcdctl for etcd).
+      x-proxy-notes: Returns a consistent, restorable snapshot of the bbolt database.
       responses:
         '200':
           description: Backup file.
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
-        '501': { description: Backup unsupported for this storage engine. }
+        '500': { description: Could not create the database snapshot. }
   /openapi.yaml:
     get:
       tags: [Admin]
@@ -450,14 +557,28 @@ components:
       schema: { type: string }
   requestBodies:
     SearchBody:
-      description: ES _search body (query DSL + aggregations + size).
-      required: false
+      description: ES _search body with Query DSL, aggregations, and pagination fields.
+      required: true
       content:
         application/json:
           schema: { type: object }
+    MultiSearchBody:
+      required: true
+      description: Alternating NDJSON header and search body lines.
+      content:
+        application/x-ndjson:
+          schema: { type: string }
+    ESQLBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [query]
+            properties:
+              query: { type: string }
+              filter: { type: object }
   responses:
-    OK:
-      description: OK.
     BadRequest:
       description: Malformed or unsupported request.
       content:
@@ -473,6 +594,16 @@ components:
       content:
         application/json:
           schema: { $ref: '#/components/schemas/SearchResponse' }
+    MultiSearchOK:
+      description: One JSON result per request item, in batch order.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              responses:
+                type: array
+                items: { type: object }
   schemas:
     Error:
       type: object
@@ -493,6 +624,18 @@ components:
         hits:
           type: object
           properties:
-            total: { type: object }
-            hits: { type: array, items: { type: object } }
+            total:
+              oneOf:
+                - type: object
+                - type: integer
+              description: Integer when rest_total_hits_as_int is true.
+            hits:
+              type: array
+              items:
+                type: object
+                properties:
+                  sort:
+                    type: array
+                    items: {}
+                    description: Values in the requested sort order, usable as search_after.
         aggregations: { type: object }

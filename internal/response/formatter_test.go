@@ -3,7 +3,9 @@ package response
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -155,6 +157,50 @@ func TestFormat(t *testing.T) {
 				tc.checkFunc(t, resp)
 			}
 		})
+	}
+}
+
+func TestHitIdentityInFormatAndStream(t *testing.T) {
+	ndjson := `{"_id":"source-007","id":"business-id","event_id":"event-id","_time":"2026-04-14T00:00:00.123456789Z"}` + "\n" +
+		`{"id":"business-id","event_id":"event-id"}` + "\n" + `{"event_id":"event-id","id":"business-id"}` + "\n"
+	buffered, err := Format(strings.NewReader(ndjson), "logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	count, err := StreamSearch(&out, strings.NewReader(ndjson), "logs", nil)
+	if err != nil || count != 3 {
+		t.Fatalf("streamed %d hits, err = %v", count, err)
+	}
+	var streamed ESSearchResponse
+	if err := json.Unmarshal(out.Bytes(), &streamed); err != nil {
+		t.Fatal(err)
+	}
+	hits := buffered.Hits.Hits
+	if len(hits) != 3 || !reflect.DeepEqual(hits, streamed.Hits.Hits) {
+		t.Fatalf("identity mismatch: buffered = %+v, streamed = %+v", hits, streamed.Hits.Hits)
+	}
+	if hit := hits[0]; hit.ID != "source-007" || hit.Source["id"] != "business-id" || hit.Source["event_id"] != "event-id" || hit.Source["@timestamp"] != "2026-04-14T00:00:00.123456789Z" {
+		t.Fatalf("explicit identity or source changed: %+v", hit)
+	}
+	if _, exposed := hits[0].Source["_id"]; exposed {
+		t.Fatal("reserved _id leaked into _source")
+	}
+	if hits[1].ID != hits[2].ID || len(hits[1].ID) != idHexLen {
+		t.Fatalf("generated IDs are unstable or replaced by a business field: %q and %q", hits[1].ID, hits[2].ID)
+	}
+}
+
+func TestScanHitsStopsOnVisitorError(t *testing.T) {
+	sentinel := errors.New("stop")
+	err := ScanHits(strings.NewReader(`{"_id":"first"}`+"\nnot-json\n"), "", func(hit ESHit) error {
+		if hit.ID != "first" || hit.Index != "logs" {
+			t.Fatalf("unexpected hit: %+v", hit)
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("ScanHits returned %v, want visitor error", err)
 	}
 }
 

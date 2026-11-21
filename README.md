@@ -1,102 +1,65 @@
-# Kibana-VictoriaLogs Adapter
+# kibana-victorialogs-adapter
 
-A single-binary Go API gateway that lets **Kibana / OpenSearch Dashboards** use
-**VictoriaLogs** as the log backend — **no Elasticsearch required**. ES Query DSL
-is translated to LogsQL on the fly, saved objects live in an embedded store
-(BoltDB / memory / etcd), and the ES cluster / security surface is stubbed
-in-process so a stock Kibana boots standalone.
+A Go service that lets Kibana query VictoriaLogs. It translates the Elasticsearch Query DSL used by Classic Discover into LogsQL and stores dashboards, data views, and other saved objects in a local bbolt file. A deployment consists of Kibana, the adapter, and VictoriaLogs.
 
-**v0.1.0** — initial release. Full-text query family (`match` / `multi_match` /
-`simple_query_string` / ...), conditional + pipeline aggregations (Lens), a
-configurable reported ES version (`PROXY_ES_VERSION`), a served OpenAPI spec
-(`GET /openapi.yaml`), and structured `unsupported_feature` errors for every
-untranslatable feature. See [docs/RFC.md](docs/RFC.md) for the query/agg
-coverage matrix and [docs/roadmap.md](docs/roadmap.md) for the feature list and
-roadmap.
+## Tested versions
 
-## Quick Start
-
-```bash
-git clone https://github.com/ekarisky/kibana-victorialogs-adapter.git
-cd kibana-victorialogs-adapter
-cp .env.example .env
-# Edit .env — set PROXY_VL_URL to your VictoriaLogs instance
-go run ./cmd/proxy
-```
-
-Point Kibana at the adapter by setting `elasticsearch.hosts` to
-`http://adapter:9200` in `kibana.yml`. A fresh Kibana 8.17 boots standalone and
-reaches `overall: available` (196/196 plugins); Discover renders VictoriaLogs
-documents.
-
-See [docs/SETUP.md](docs/SETUP.md) for the full prereq / build / run / test /
-deploy guide.
-
-## Config
-
-Set `PROXY_CONFIG=/path/to/config.yaml` to load a YAML config file
-(`configs/config.yaml` for reference). Without it, env vars are used. Env vars
-always override file values.
-
-| Variable | Default | Purpose |
+| Component | Version | Role in validation |
 |---|---|---|
-| `PROXY_VL_URL` | `http://localhost:9428` | VictoriaLogs (log queries) |
-| `PROXY_BOLT_PATH` | `./var/savedobjects.db` | BoltDB file for saved objects |
-| `PROXY_SCROLL_TTL` | `1m` | Scroll context TTL |
-| `PROXY_LISTEN_ADDR` | `0.0.0.0` | Bind address |
-| `PROXY_PORT` | `9200` | Listen port |
-| `PROXY_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
-| `PROXY_LOG_FORMAT` | `json` | `json` or `text` |
-| `PROXY_OTLP_ENDPOINT` | _(unset)_ | OTel collector endpoint (optional) |
-| `PROXY_STREAM_THRESHOLD` | `1000` | Stream `_search` when `size` ≥ this (0 disables) |
-| `PROXY_RATE_LIMIT_RPS` | `0` | Per-client-IP rate limit (0 disables) |
-| `PROXY_ES_VERSION` | `8.17.0` | Reported ES version — pair with Kibana (share major, ≤ minor) |
-| `PROXY_STORE` | `bolt` | Saved-object backend: `bolt`, `memory`, `etcd` (HA) |
-| `PROXY_ETCD_ENDPOINTS` | _(unset)_ | etcd endpoints for `PROXY_STORE=etcd` |
-| `PROXY_TENANTS` | _(unset)_ | Index-pattern → VL tenant rules (`team1-*=1:0,...`) |
+| Kibana | **8.19.25** | Same version on both comparison stacks |
+| Elasticsearch | **8.19.25** | Reference backend for comparison |
+| VictoriaLogs | **v1.54.0** | Log backend behind the adapter |
 
-The full table (including `PROXY_CONFIG`, `PROXY_FIELD_CACHE_*`,
-`PROXY_RATE_LIMIT_BURST`, `PROXY_ETCD_DIAL_TIMEOUT`) is in
-[AGENTS.md](AGENTS.md).
+The adapter advertises Elasticsearch 8.19.25 by default. The comparison used digest-pinned images. The release baseline is the squashed revision `d085d3c`. Its build and test inputs match `39f54c1`, which was used for the saved-object restart check. See the [comparison images](docker/docker-compose.compatibility.yml) and [recorded runs](docs/compatibility/TEST-SPEC-STATUS.md).
 
-Zero-downtime saved-object backup: `curl -o backup.db http://localhost:9200/_savedobjects/backup`
+## Compatibility
 
-## Build & Test
+| Area | Verified behavior and limits |
+|---|---|
+| Classic Discover with KQL | Data views, field and free-text filters, time windows, histogram interactions, sorting, local pagination, and server-side **Load more**. The selected Classic KQL corpus passed on both stacks. Explicit empty strings require ingest metadata when VictoriaLogs drops the field. |
+| Dashboards and Lens | The tested scenarios cover opening and reopening saved-search panels, filtering, empty panels, **Open in Discover**, editing treemap and pie, and panel-local time ranges. Aggregation support varies by operation and nesting. |
+| Saved objects | A restart using the same bbolt volume preserves the tested dashboard, search, and data view. Upgrades from older Kibana versions need separate validation. |
+| Tenants | A single VictoriaLogs endpoint can serve several logical tenants selected by configured index patterns. Separate searches and per-item `_msearch` routing were verified. Enforce access to tenant routes at the ingress. |
+| ES\|QL and other modes | ES\|QL is separate from Classic KQL. The adapter implements a subset and the comparative REST and UI cases still have gaps. Lucene parity, other Kibana versions, and OpenSearch Dashboards are outside the verified release profile. Elasticsearch `nested` queries return an explicit unsupported error. |
 
-```bash
-make build         # → bin/proxy
-make test          # unit tests
-go test -race ./...# pre-commit gate
-make lint          # golangci-lint
-make openapi-lint  # redocly lint of docs/openapi.yaml
+Send log ingestion directly to VictoriaLogs. The adapter serves Elasticsearch compatibility responses for Kibana, including security probes. Use a reverse proxy to enforce authentication, authorization and TLS for shared deployments.
+
+## Run with Docker
+
+From the repository root, build the image and create a volume for saved objects. The example assumes an existing VictoriaLogs instance is reachable from the container on port 9428 of the Docker host. Set `PROXY_VL_URL` to the URL of your instance.
+
+```sh
+docker build -t kibana-victorialogs-adapter .
+docker volume create adapter-data
+docker network create adapter-net
+docker run -d --name kibana-victorialogs-adapter \
+  --network adapter-net \
+  --add-host host.docker.internal:host-gateway \
+  -p 127.0.0.1:9200:9200 \
+  -e PROXY_VL_URL=http://host.docker.internal:9428 \
+  --mount type=volume,source=adapter-data,target=/data \
+  kibana-victorialogs-adapter
+curl --fail http://127.0.0.1:9200/health/ready
 ```
 
-## Deploy
+Readiness returns HTTP 200 when the adapter can reach VictoriaLogs. Run Kibana on the same network for a local check. The example disables authentication and binds Kibana to loopback.
 
-```bash
-# Docker
-docker build -f docker/Dockerfile -t kibana-victorialogs-adapter .
-
-# Kubernetes
-kubectl apply -f deploy/kubernetes/
-
-# Helm
-helm install kibana-adapter deploy/helm/ \
-  --set config.vlURL=http://my-vl:9428 \
-  --set config.boltPath=/data/savedobjects.db \
-  --set config.esVersion=8.17.0
+```sh
+docker run -d --name adapter-kibana \
+  --network adapter-net \
+  -p 127.0.0.1:5601:5601 \
+  -e 'ELASTICSEARCH_HOSTS=["http://kibana-victorialogs-adapter:9200"]' \
+  -e XPACK_SECURITY_ENABLED=false \
+  docker.elastic.co/kibana/kibana:8.19.25
 ```
 
-For HA, set `replicaCount > 1`, `config.storeBackend=etcd`, and
-`config.etcdEndpoints`. See [docs/SETUP.md](docs/SETUP.md#deploy) for details.
+In Kibana, create a data view such as `logs*` with time field `@timestamp`, then open Discover. [Open Kibana](http://127.0.0.1:5601)
 
-## Documentation
+The adapter image runs as UID/GID `1001:1001` and opens `/data/savedobjects.db`. Reuse the same volume when replacing the container. For an existing database or a bind mount, see [Setup](docs/SETUP.md).
 
-- [Architecture](docs/architecture.md) — system design, data flows, scalability.
-- [Setup](docs/SETUP.md) — prereqs, build, run, test, deploy.
-- [API reference](docs/API.md) — translated surface, error model, ES version pairing.
-- [RFC](docs/RFC.md) — query/agg coverage matrix, Kibana version support, NFRs.
-- [Roadmap](docs/roadmap.md) — features and backlog.
-- [OpenAPI spec](docs/openapi.yaml) — served at `GET /openapi.yaml`.
-- [Security](SECURITY.md) — reporting vulnerabilities, threat model.
-- [Contributing](CONTRIBUTING.md) — branches, commits, test gate.
+## Reference
+
+- [Configuration and operations](docs/SETUP.md)
+- [API, query coverage and limitations](docs/API.md)
+- [Architecture](docs/architecture.md)
+- [Security](SECURITY.md) and [contributor checks](CONTRIBUTING.md)

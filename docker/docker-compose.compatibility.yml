@@ -1,0 +1,66 @@
+# Disposable Kibana 8.19.25 comparison stack. No ports are exposed on the host.
+services:
+  elasticsearch:
+    image: &elasticsearch-image docker.elastic.co/elasticsearch/elasticsearch:8.19.25@sha256:5bfdf4313b9bc05c0d46fe219d6e67710eb0c7654ed6c275167bdf9beefc56f0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms768m -Xmx768m
+    networks: [reference]
+
+  kibana-reference:
+    image: &kibana-image docker.elastic.co/kibana/kibana:8.19.25@sha256:c6750ac07387a705f0bcb5b351ef2192cf8a66c16ad0080f701dc4181a91480c
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      XPACK_SECURITY_ENABLED: "false"
+      TELEMETRY_ENABLED: "false"
+      NODE_OPTIONS: --max-old-space-size=2048
+    depends_on: [elasticsearch]
+    networks: [reference]
+
+  victorialogs:
+    image: &victorialogs-image victoriametrics/victoria-logs:v1.54.0@sha256:ee4e820cac3721f5f5d91641b950c22439593adc4224f9655e5333d5a84c1dfe
+    command: ["-storageDataPath=/victoria-logs-data", "-retentionPeriod=3650d"]
+    networks: [candidate]
+
+  adapter:
+    build:
+      context: ..
+    environment:
+      PROXY_VL_URL: http://victorialogs:9428
+      PROXY_ES_VERSION: "8.19.25"
+      PROXY_TENANTS: "test=17:25,index_1=31:1,index_2=31:2,index_3=31:3,index_*=31:4,test_date_filter=32:1,test_bool_msm=32:2,test1=33:1,test2=33:2,test3=33:3"
+    depends_on: [victorialogs]
+    networks: [candidate]
+
+  kibana-candidate:
+    image: *kibana-image
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://adapter:9200"]'
+      XPACK_SECURITY_ENABLED: "false"
+      TELEMETRY_ENABLED: "false"
+      NODE_OPTIONS: --max-old-space-size=2048
+    depends_on: [adapter]
+    networks: [candidate]
+
+  checks:
+    build:
+      context: ../tests/compatibility
+    init: true
+    shm_size: 256mb
+    command: [starter]
+    environment:
+      COMPOSE_PROJECT: "${COMPOSE_PROJECT_NAME}"
+      COMPAT_ADAPTER_REVISION: "${COMPAT_ADAPTER_REVISION:-}"
+      COMPAT_ADAPTER_STATUS: "${COMPAT_ADAPTER_STATUS:-}"
+      COMPAT_ELASTICSEARCH_IMAGE: *elasticsearch-image
+      COMPAT_KIBANA_IMAGE: *kibana-image
+      COMPAT_VICTORIALOGS_IMAGE: *victorialogs-image
+    volumes:
+      - ../var/compatibility:/artifacts
+    depends_on: [kibana-reference, kibana-candidate]
+    networks: [reference, candidate]
+
+networks:
+  reference:
+  candidate:

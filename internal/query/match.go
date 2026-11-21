@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -11,11 +12,12 @@ import (
 // scoring, so each term becomes a phrase filter.
 type MatchNode struct {
 	Field, Query, Operator string
+	phrase                 bool
 }
 
 func (n *MatchNode) NodeType() string { return "match" }
 
-type MatchHandler struct{}
+type MatchHandler struct{ fieldTypes map[string]string }
 
 func (h *MatchHandler) QueryType() string { return "match" }
 
@@ -24,9 +26,19 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("match handler: wrong node type")
 	}
+	typ := h.fieldTypes[n.Field]
+	if filter, handled, err := matchScalar(n.Field, typ, n.Query); handled {
+		return filter, err
+	}
+	if typ == "text" && len(strings.Fields(n.Query)) > 0 {
+		return matchText(n.Field, n.Query, n.Operator), nil
+	}
 	terms := splitTerms(n.Query)
 	if len(terms) == 0 {
 		return matchAllLogsQL, nil
+	}
+	if n.phrase {
+		return vlPhrase(n.Field, regexp.QuoteMeta(n.Query)), nil
 	}
 	esc := escapeTerms(terms)
 	if n.Operator == "and" {
@@ -39,15 +51,15 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 	return vlPhrase(n.Field, strings.Join(esc, "|")), nil
 }
 
-// MatchPhraseNode is the ES "match_phrase" query: terms in the given order as a
-// single phrase. Special regex characters are escaped so the phrase is literal.
+// MatchPhraseNode represents a phrase query on the keyword fields exposed by
+// the log mapping. A keyword is indexed as a single token.
 type MatchPhraseNode struct {
 	Field, Query string
 }
 
 func (n *MatchPhraseNode) NodeType() string { return "match_phrase" }
 
-type MatchPhraseHandler struct{}
+type MatchPhraseHandler struct{ fieldTypes map[string]string }
 
 func (h *MatchPhraseHandler) QueryType() string { return "match_phrase" }
 
@@ -56,10 +68,58 @@ func (h *MatchPhraseHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("match_phrase handler: wrong node type")
 	}
-	if strings.TrimSpace(n.Query) == "" {
-		return matchAllLogsQL, nil
+	typ := h.fieldTypes[n.Field]
+	if filter, handled, err := matchScalar(n.Field, typ, n.Query); handled {
+		return filter, err
 	}
-	return vlPhrase(n.Field, regexp.QuoteMeta(n.Query)), nil
+	if typ == "text" {
+		return strconv.Quote(n.Field) + ":i(" + strconv.Quote(n.Query) + ")", nil
+	}
+	return exactValue(n.Field, n.Query), nil
+}
+
+func matchScalar(field, typ, value string) (filter string, handled bool, err error) {
+	switch {
+	case isNumericFieldType(typ):
+		if err := validateNumber(typ, value); err != nil {
+			return "", true, err
+		}
+		switch typ {
+		case "byte", "short", "integer", "long":
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return "", true, &FieldValueError{Type: "number_format_exception", Reason: fmt.Sprintf("For input string: %q", value)}
+			}
+			return exactValue(field, strconv.FormatInt(n, 10)), true, nil
+		case "unsigned_long":
+			n, err := strconv.ParseUint(value, 10, 64)
+			if err != nil {
+				return "", true, &FieldValueError{Type: "number_format_exception", Reason: fmt.Sprintf("For input string: %q", value)}
+			}
+			return exactValue(field, strconv.FormatUint(n, 10)), true, nil
+		}
+		return strconv.Quote(field) + ":range[" + value + "," + value + "]", true, nil
+	case typ == "boolean":
+		if value != "true" && value != "false" {
+			return "", true, &FieldValueError{Type: "illegal_argument_exception", Reason: fmt.Sprintf("failed to parse boolean value %q", value)}
+		}
+		return exactValue(field, value), true, nil
+	case typ == "keyword", typ == "constant_keyword", typ == "wildcard", field == "_id":
+		return exactValue(field, value), true, nil
+	default:
+		return "", false, nil
+	}
+}
+
+func matchText(field, value, operator string) string {
+	terms := strings.Fields(value)
+	for i, term := range terms {
+		terms[i] = strconv.Quote(field) + ":i(" + strconv.Quote(term) + ")"
+	}
+	if operator == "and" {
+		return "(" + strings.Join(terms, " AND ") + ")"
+	}
+	return "(" + strings.Join(terms, " OR ") + ")"
 }
 
 // MatchPhrasePrefixNode is the ES "match_phrase_prefix" query: the phrase with

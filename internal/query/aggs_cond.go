@@ -2,6 +2,7 @@ package query
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -136,6 +137,9 @@ func translateClause(tr *Translator, clause any) (string, error) {
 		return "", err
 	}
 	logsql, err := tr.Translate(body)
+	if errors.Is(err, ErrMatchNone) {
+		return "NOT *", nil
+	}
 	if err != nil {
 		return "", err
 	}

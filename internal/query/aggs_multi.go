@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -77,18 +78,33 @@ func multiTermsFields(s AggSpec) []string {
 	return fields
 }
 
-// walkComposite paginates a multi-source grouping with a lexicographic
-// after-cursor: rows greater than the cursor, expressed as a telescoping OR.
 func (p *aggPlanner) walkComposite(s AggSpec, path []string) (AggSpec, error) {
 	sources := compositeSources(s)
+	if len(sources) == 0 {
+		return s, unsupportedAggKind(s.Kind)
+	}
 	fields := make([]string, len(sources))
+	s.CompositeTypes = make(map[string]string, len(sources))
 	for i, src := range sources {
 		fields[i] = src.field
+		s.CompositeTypes[src.field] = p.opts.FieldTypes[src.field]
+		if len(s.SubAggs) == 0 {
+			// Quoted fields keep this raw grouping separate from a multi_terms
+			// or a composite with child metrics over the same fields.
+			fields[i] = strconv.Quote(src.field)
+		}
 	}
 	token := strings.Join(fields, ", ")
 	s.GroupPart = token
-	nodePath := append(path, token)
+	nodePath := append(append([]string{}, path...), token)
 	d := p.draft(nodePath)
+	if len(s.SubAggs) == 0 {
+		// A raw tuple groups documents with identical values. The formatter
+		// expands each tuple into unique array combinations and applies the
+		// cursor to the resulting keys, which differ from the raw values.
+		d.extraFilter = strings.Join(p.condChain, " AND ")
+		return s, nil
+	}
 	if after := compositeAfterFilter(sources, compositeAfterValues(s)); after != "" {
 		if chain := strings.Join(p.condChain, " AND "); chain != "" {
 			d.extraFilter = chain + " AND " + after

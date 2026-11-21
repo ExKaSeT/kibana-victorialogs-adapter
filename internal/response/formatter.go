@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"sort"
+
+	"example.com/kibana-victorialogs-adapter/internal/logfields"
 )
 
 const (
 	defaultIndex   = "logs"
 	timestampField = "@timestamp"
 	vlTimeField    = "_time"
+	vlHitIDField   = "_id"
 	hitScore       = 1.0
 	idHexLen       = 16
 )
@@ -21,32 +24,12 @@ const (
 // Format reads VictoriaLogs NDJSON output (one JSON object per line)
 // and returns an ES _search response. _time fields are remapped to @timestamp.
 func Format(r io.Reader, index string) (*ESSearchResponse, error) {
-	if index == "" {
-		index = defaultIndex
-	}
-
-	var hits []ESHit
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, aggsScannerInitBuf), aggsScannerMaxBuf)
-
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var entry map[string]any
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return nil, fmt.Errorf("parse NDJSON line: %w", err)
-		}
-		hits = append(hits, ESHit{
-			Index:  index,
-			ID:     generateID(entry),
-			Score:  hitScore,
-			Source: toSource(entry),
-		})
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read NDJSON: %w", err)
+	hits := []ESHit{}
+	if err := ScanHits(r, index, func(hit ESHit) error {
+		hits = append(hits, hit)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	maxScore := 0.0
@@ -64,16 +47,50 @@ func Format(r io.Reader, index string) (*ESSearchResponse, error) {
 	}, nil
 }
 
-func toSource(entry map[string]any) map[string]any {
-	source := make(map[string]any, len(entry))
-	for k, v := range entry {
-		if k == vlTimeField {
-			source[timestampField] = v
-		} else {
-			source[k] = v
+// ScanHits visits VictoriaLogs hits without buffering the full result set.
+// Each hit owns its decoded source, which the visitor may retain.
+func ScanHits(r io.Reader, index string, visit func(ESHit) error) error {
+	if index == "" {
+		index = defaultIndex
+	}
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, aggsScannerInitBuf), aggsScannerMaxBuf)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(line, &entry); err != nil {
+			return fmt.Errorf("parse NDJSON line: %w", err)
+		}
+		if entry == nil {
+			entry = map[string]any{}
+		}
+		if err := visit(makeHit(index, entry)); err != nil {
+			return err
 		}
 	}
-	return source
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("read NDJSON: %w", err)
+	}
+	return nil
+}
+
+func makeHit(index string, entry map[string]any) ESHit {
+	logfields.RestoreEmptyStrings(entry)
+	// Collectors can carry an assigned Elasticsearch ID in the reserved _id
+	// field. Existing records still use the hash of their original fields.
+	id, _ := entry[vlHitIDField].(string)
+	if id == "" {
+		id = generateID(entry)
+	}
+	delete(entry, vlHitIDField)
+	if ts, ok := entry[vlTimeField]; ok {
+		entry[timestampField] = ts
+		delete(entry, vlTimeField)
+	}
+	return ESHit{Index: index, ID: id, Score: hitScore, Source: entry}
 }
 
 func generateID(entry map[string]any) string {

@@ -13,7 +13,7 @@ probe() {
 # seed one log line so stats functions have input
 curl -s -X POST "$VL/insert/jsonline" \
 	-H 'Content-Type: application/stream+json' \
-	-d '{"_msg":"hello world","level":"info","rows":"42","ip":"10.0.0.5","_time":"2026-01-01T00:00:00Z"}' >/dev/null
+	-d '{"_msg":"hello world","level":"info","rows":"42","ip":"192.0.2.5","_time":"2026-01-01T00:00:00Z"}' >/dev/null
 
 probe "count_if" '* | stats count_if(level:info) as c'
 probe "count_if_time" '* | stats count_if(_time:>=2025-01-01T00:00:00Z) as c'
@@ -22,7 +22,7 @@ probe "sum_if" '* | stats sum_if(rows, level:info) as c'
 probe "min_if_max_if" '* | stats min_if(rows, level:info) as lo, max_if(rows, level:info) as hi'
 probe "sort_asc_limit" '* | stats count() as c by (level) | sort by (c) limit 1'
 probe "in_filter" 'level:in("info","error")'
-probe "ipv4_range" 'ip:ipv4_range("10.0.0.1","10.0.0.9")'
+probe "ipv4_range" 'ip:ipv4_range("192.0.2.1","192.0.2.9")'
 probe "any_value" '* | stats any_value(level) as v'
 probe "first_value" '* | stats first_value(level) as v'
 probe "stddev_stdvar" '* | stats stddev(rows) as sd, stdvar(rows) as sv'

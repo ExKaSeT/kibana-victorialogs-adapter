@@ -2,7 +2,6 @@ package response
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,34 +13,20 @@ import (
 // Returns the number of hits streamed. Once the first byte is written the
 // response envelope is committed, so callers must treat errors as mid-stream.
 func StreamSearch(w io.Writer, r io.Reader, index string, total *ESTotal) (int, error) {
-	if index == "" {
-		index = defaultIndex
-	}
-
 	bw := bufio.NewWriter(w)
 	if err := writeStreamPrefix(bw, total); err != nil {
 		return 0, err
 	}
 
 	n := 0
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, aggsScannerInitBuf), aggsScannerMaxBuf)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var entry map[string]any
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return n, fmt.Errorf("parse NDJSON line: %w", err)
-		}
-		if err := writeStreamHit(bw, index, entry, n > 0); err != nil {
-			return n, err
+	if err := ScanHits(r, index, func(hit ESHit) error {
+		if err := writeStreamHit(bw, hit, n > 0); err != nil {
+			return err
 		}
 		n++
-	}
-	if err := scanner.Err(); err != nil {
-		return n, fmt.Errorf("read NDJSON: %w", err)
+		return nil
+	}); err != nil {
+		return n, err
 	}
 
 	maxScore := 0.0
@@ -71,17 +56,11 @@ func writeStreamPrefix(w io.Writer, total *ESTotal) error {
 	return err
 }
 
-func writeStreamHit(w io.Writer, index string, entry map[string]any, needComma bool) error {
+func writeStreamHit(w io.Writer, hit ESHit, needComma bool) error {
 	if needComma {
 		if _, err := io.WriteString(w, ","); err != nil {
 			return err
 		}
-	}
-	hit := ESHit{
-		Index:  index,
-		ID:     generateID(entry),
-		Score:  hitScore,
-		Source: toSource(entry),
 	}
 	data, err := json.Marshal(hit)
 	if err != nil {

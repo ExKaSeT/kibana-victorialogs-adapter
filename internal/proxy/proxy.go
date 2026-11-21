@@ -5,15 +5,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/metadata"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/metrics"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/response"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/savedobjects"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/tenant"
+	"example.com/kibana-victorialogs-adapter/internal/metadata"
+	"example.com/kibana-victorialogs-adapter/internal/metrics"
+	"example.com/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/response"
+	"example.com/kibana-victorialogs-adapter/internal/savedobjects"
+	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
 
 // LogQuerier is the VictoriaLogs query boundary the proxy depends on.
@@ -113,15 +112,9 @@ func (p *Proxy) dispatch(w http.ResponseWriter, r *http.Request, route RouteType
 }
 
 func (p *Proxy) handleMetadata(w http.ResponseWriter, r *http.Request) {
-	// Bare PUT /{index} (index creation) is acknowledged — clears Kibana's
-	// plugin-index boot warnings without creating a real backing index.
+	// Bare PUT /{index} can configure field types for a logical log index.
 	if isBareIndexCreate(r.Method, r.URL.Path) {
-		idx := strings.TrimPrefix(r.URL.Path, "/")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"acknowledged":        true,
-			"shards_acknowledged": true,
-			"index":               idx,
-		})
+		p.createLogIndex(w, r)
 		return
 	}
 	// POST /{index}/_update_by_query and /_delete_by_query on non-saved-object
@@ -131,9 +124,9 @@ func (p *Proxy) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, indexWriteOpAck(op))
 		return
 	}
-	// PUT /{index}/_settings (e.g. a plugin marking its index hidden) is acked.
+	// Log indices support default search fields. Other plugin settings are acknowledged.
 	if isIndexSettingsUpdate(r.Method, r.URL.Path) {
-		writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true})
+		p.updateLogIndexSettings(w, r)
 		return
 	}
 	h := p.metadata.Handler(r.URL.Path)

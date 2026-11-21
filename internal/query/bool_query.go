@@ -28,35 +28,48 @@ func (h *BoolHandler) Translate(node ASTNode) (string, error) {
 	conj = append(conj, n.Must...)
 	conj = append(conj, n.Filter...)
 
-	hasSiblings := len(conj) > 1 || len(n.Should) > 0 || len(n.MustNot) > 0
+	if len(conj)+len(n.Should)+len(n.MustNot) == 0 {
+		return matchAllLogsQL, nil
+	}
+	minimum := n.MinimumShouldMatch
+	if len(conj) == 0 {
+		if len(n.Should) > 0 {
+			minimum = max(1, minimum)
+		} else {
+			// Elasticsearch rebuilds a pure-negative query around match_all
+			// unless the caller disables the adjustment.
+			if n.DisablePureNegative {
+				return "", ErrMatchNone
+			}
+			minimum = 0
+		}
+	}
+	if minimum > len(n.Should) {
+		return "", ErrMatchNone
+	}
 	var parts []string
 
 	for _, child := range conj {
 		translated, err := h.registry.Translate(child)
-		// A must/filter clause that matches nothing empties the whole result;
-		// propagate the short-circuit so the proxy skips the VL call.
-		if errors.Is(err, ErrMatchNone) {
-			return "", ErrMatchNone
-		}
 		if err != nil {
 			return "", err
 		}
-		if hasSiblings && isShouldOnlyBool(child) {
-			translated = "(" + translated + ")"
+		if translated != matchAllLogsQL {
+			parts = append(parts, translated)
 		}
-		parts = append(parts, translated)
 	}
 
-	if len(n.Should) > 0 {
-		shouldParts, err := h.translateAll(n.Should)
+	if minimum > 0 {
+		shouldExpr, err := h.translateShould(n.Should, minimum)
 		if err != nil {
 			return "", err
 		}
-		shouldExpr := strings.Join(shouldParts, " OR ")
-		if len(parts) > 0 || len(n.MustNot) > 0 {
-			shouldExpr = "(" + shouldExpr + ")"
+		if shouldExpr != "" {
+			if minimum == 1 && (len(parts) > 0 || len(n.MustNot) > 0) {
+				shouldExpr = "(" + shouldExpr + ")"
+			}
+			parts = append(parts, shouldExpr)
 		}
-		parts = append(parts, shouldExpr)
 	}
 
 	for _, child := range n.MustNot {
@@ -68,19 +81,19 @@ func (h *BoolHandler) Translate(node ASTNode) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		parts = append(parts, "NOT "+translated)
+		if translated == matchAllLogsQL {
+			return "", ErrMatchNone
+		}
+		parts = append(parts, "NOT "+groupBoolExpression(translated, true))
 	}
 
-	result := strings.Join(parts, " AND ")
-	if result == "" {
-		// An all-filter query whose only clause was a stripped @timestamp range
-		// (common in Kibana Discover) reduces to "match everything".
+	if len(parts) == 0 {
 		return matchAllLogsQL, nil
 	}
-	return result, nil
+	return joinBoolAnd(parts), nil
 }
 
-func (h *BoolHandler) translateAll(nodes []ASTNode) ([]string, error) {
+func (h *BoolHandler) translateShould(nodes []ASTNode, minimum int) (string, error) {
 	out := make([]string, 0, len(nodes))
 	for _, child := range nodes {
 		translated, err := h.registry.Translate(child)
@@ -90,14 +103,61 @@ func (h *BoolHandler) translateAll(nodes []ASTNode) ([]string, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		out = append(out, translated)
+		if translated == matchAllLogsQL {
+			minimum--
+		} else {
+			out = append(out, translated)
+		}
 	}
-	return out, nil
+	if minimum > len(out) {
+		return "", ErrMatchNone
+	}
+	return shouldMatchExpression(out, max(minimum, 0))
 }
 
-func isShouldOnlyBool(node ASTNode) bool {
-	b, ok := node.(*BoolNode)
-	return ok && len(b.Should) > 1 && len(b.Must) == 0 && len(b.Filter) == 0 && len(b.MustNot) == 0
+func joinBoolAnd(parts []string) string {
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	for i, part := range parts {
+		parts[i] = groupBoolExpression(part, false)
+	}
+	return strings.Join(parts, " AND ")
+}
+
+// Group binary operators at the current expression level. Operators inside
+// quoted terms and existing groups do not affect the parent query.
+func groupBoolExpression(expr string, includeAnd bool) string {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if quote != 0 {
+			switch {
+			case c == '\\' && quote != '`':
+				i++
+			case c == quote:
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ' ':
+			if depth != 0 || i == 0 || i == len(expr)-1 {
+				continue
+			}
+			if includeAnd || len(expr)-i >= 4 && strings.EqualFold(expr[i:i+4], " OR ") {
+				return "(" + expr + ")"
+			}
+		}
+	}
+	return expr
 }

@@ -7,19 +7,24 @@ type Translator struct {
 
 // New returns a Translator with all built-in handlers registered.
 func New() *Translator {
+	return newTranslator(nil, nil)
+}
+
+func newTranslator(defaultFields []string, fieldTypes map[string]string) *Translator {
 	reg := NewRegistry()
 	reg.Register(&MatchAllHandler{})
 	reg.Register(&TermHandler{})
-	reg.Register(&RangeHandler{})
+	reg.Register(&RangeHandler{FieldTypes: fieldTypes})
 	reg.Register(NewBoolHandler(reg))
-	reg.Register(&QueryStringHandler{})
-	reg.Register(&WildcardHandler{})
+	reg.Register(&QueryStringHandler{fieldTypes: fieldTypes})
+	reg.Register(&WildcardHandler{fieldTypes: fieldTypes})
 	reg.Register(&ExistsHandler{})
 	reg.Register(&PrefixHandler{})
 	reg.Register(&RegexpHandler{})
 	reg.Register(&FuzzyHandler{})
-	reg.Register(&MatchHandler{})
-	reg.Register(&MatchPhraseHandler{})
+	reg.Register(&MatchHandler{fieldTypes: fieldTypes})
+	reg.Register(multiMatchHandler{defaultFields: defaultFields})
+	reg.Register(&MatchPhraseHandler{fieldTypes: fieldTypes})
 	reg.Register(&MatchPhrasePrefixHandler{})
 	reg.Register(&MatchBoolPrefixHandler{})
 	reg.Register(&TermsHandler{})
@@ -29,6 +34,20 @@ func New() *Translator {
 	reg.Register(&wrapperHandler{queryType: "boosting", registry: reg})
 	reg.Register(&DisMaxHandler{registry: reg})
 	return &Translator{registry: reg}
+}
+
+// WithDefaultFields scopes fieldless multi_match clauses without changing the
+// translator shared by concurrent requests.
+func (t *Translator) WithDefaultFields(fields []string) *Translator {
+	return t.WithLogFields(fields, nil)
+}
+
+// WithLogFields scopes translation to the selected log indices.
+func (t *Translator) WithLogFields(defaultFields []string, fieldTypes map[string]string) *Translator {
+	if len(defaultFields) == 0 && len(fieldTypes) == 0 {
+		return t
+	}
+	return newTranslator(defaultFields, fieldTypes)
 }
 
 // Translate converts ES Query DSL JSON bytes to a LogsQL query string.

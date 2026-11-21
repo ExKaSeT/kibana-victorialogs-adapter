@@ -180,8 +180,7 @@ func indexWriteOpAck(op string) map[string]any {
 }
 
 // isIndexSettingsUpdate reports PUT /{index}/_settings on a non-saved-object
-// index — acknowledged (no-op) by the metadata route so plugins that adjust
-// index settings (e.g. eventLog marking indices hidden) don't error at boot.
+// index, served by the metadata route.
 func isIndexSettingsUpdate(method, path string) bool {
 	return method == http.MethodPut && strings.HasSuffix(path, "/_settings") && strings.Count(path, "/") == 2
 }

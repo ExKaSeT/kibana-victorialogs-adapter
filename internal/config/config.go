@@ -8,8 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 // esVersionRe matches a bare semver X.Y.Z (no pre-release/build suffixes).
@@ -23,96 +21,70 @@ const (
 	defaultFieldCacheMax = 1000
 	defaultLogLevel      = "info"
 	defaultLogFormat     = "json"
-	defaultServiceName   = "kibana-victorialogs-adapter"
-	defaultServiceVer    = "0.1.0"
 	defaultBoltPath      = "./var/savedobjects.db"
 	defaultScrollTTL     = time.Minute
 	defaultStreamThresh  = 1000
 	// defaultESVersion is the reported Elasticsearch version; Kibana rejects a
 	// backend whose major differs from its own or whose minor is ahead.
-	defaultESVersion = "8.17.0"
+	defaultESVersion = "8.19.25"
 
 	maxPort = 65535
 )
 
 type Config struct {
-	Listen       ListenConfig       `yaml:"listen"`
-	Backends     BackendsConfig     `yaml:"backends"`
-	FieldCache   FieldCacheConfig   `yaml:"field_cache"`
-	Logging      LoggingConfig      `yaml:"logging"`
-	Telemetry    TelemetryConfig    `yaml:"telemetry"`
-	SavedObjects SavedObjectsConfig `yaml:"savedobjects"`
-	Search       SearchConfig       `yaml:"search"`
-	Tenants      []TenantRule       `yaml:"tenants"`
-	RateLimit    RateLimitConfig    `yaml:"rate_limit"`
-	Store        StoreConfig        `yaml:"store"`
+	Listen       ListenConfig
+	Backends     BackendsConfig
+	FieldCache   FieldCacheConfig
+	Logging      LoggingConfig
+	SavedObjects SavedObjectsConfig
+	Search       SearchConfig
+	Tenants      []TenantRule
 	// ESVersion is the Elasticsearch version reported to Kibana (metadata
 	// stubs). Must be semver (X.Y.Z); Kibana matches it against its own version.
-	ESVersion string `yaml:"es_version"`
-}
-
-// StoreConfig selects the saved-object storage backend.
-type StoreConfig struct {
-	// Backend: "bolt" (embedded file, default), "memory" (ephemeral), or
-	// "etcd" (shared cluster for HA replicas).
-	Backend         string        `yaml:"backend"`
-	EtcdEndpoints   []string      `yaml:"etcd_endpoints"`
-	EtcdDialTimeout time.Duration `yaml:"etcd_dial_timeout"`
-}
-
-// RateLimitConfig throttles requests per client IP; RPS 0 disables limiting.
-type RateLimitConfig struct {
-	RPS   float64 `yaml:"rps"`
-	Burst int     `yaml:"burst"`
+	ESVersion string
 }
 
 // SearchConfig tunes log-query behavior.
 type SearchConfig struct {
 	// StreamThreshold streams _search responses when the requested size is at
 	// least this value; 0 disables streaming.
-	StreamThreshold int `yaml:"stream_threshold"`
+	StreamThreshold int
 }
 
 // TenantRule routes queries whose index matches IndexPattern (glob) to a
 // VictoriaLogs tenant.
 type TenantRule struct {
-	IndexPattern string `yaml:"index_pattern"`
-	AccountID    int    `yaml:"account_id"`
-	ProjectID    int    `yaml:"project_id"`
+	IndexPattern string
+	AccountID    int
+	ProjectID    int
 }
 
 type ListenConfig struct {
-	Address string `yaml:"address"`
-	Port    int    `yaml:"port"`
+	Address string
+	Port    int
 }
 
 type BackendsConfig struct {
-	VictoriaLogs BackendConfig `yaml:"victorialogs"`
+	VictoriaLogs BackendConfig
 }
 
 type BackendConfig struct {
-	URL string `yaml:"url"`
+	URL string
 }
 
 type FieldCacheConfig struct {
-	TTL        time.Duration `yaml:"ttl"`
-	MaxEntries int           `yaml:"max_entries"`
+	TTL        time.Duration
+	MaxEntries int
 }
 
 type LoggingConfig struct {
-	Level  string `yaml:"level"`
-	Format string `yaml:"format"`
-}
-
-type TelemetryConfig struct {
-	OTLPEndpoint   string `yaml:"otlp_endpoint"`
-	ServiceName    string `yaml:"service_name"`
-	ServiceVersion string `yaml:"service_version"`
+	Level  string
+	Format string
 }
 
 type SavedObjectsConfig struct {
-	BoltPath  string        `yaml:"bolt_path"`
-	ScrollTTL time.Duration `yaml:"scroll_ttl"`
+	BoltPath  string
+	ScrollTTL time.Duration
 }
 
 func (c *Config) Validate() error {
@@ -157,18 +129,6 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("tenants[%d] ids must be >= 0", i)
 		}
 	}
-	if c.RateLimit.RPS < 0 || c.RateLimit.Burst < 0 {
-		return fmt.Errorf("rate_limit values must be >= 0")
-	}
-	switch c.Store.Backend {
-	case "bolt", "memory":
-	case "etcd":
-		if len(c.Store.EtcdEndpoints) == 0 {
-			return fmt.Errorf("store.etcd_endpoints required for the etcd backend")
-		}
-	default:
-		return fmt.Errorf("invalid store.backend: %q", c.Store.Backend)
-	}
 	return nil
 }
 
@@ -201,36 +161,27 @@ func validFormat(s string) bool {
 	}
 }
 
-// Load returns a config populated from environment variables with built-in defaults.
-func Load() *Config {
-	cfg := defaults()
-	applyEnvOverrides(cfg)
-	return cfg
-}
-
-// LoadFromFile overlays a YAML config file on built-in defaults, then applies
-// environment variable overrides. Partial files inherit unspecified defaults.
-func LoadFromFile(path string) (*Config, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open config file: %w", err)
+// Load reads environment variables over the built-in defaults.
+func Load() (*Config, error) {
+	if os.Getenv("PROXY_CONFIG") != "" {
+		return nil, fmt.Errorf("PROXY_CONFIG was removed: pass settings through environment variables, including PROXY_BOLT_PATH for an existing database")
 	}
-	defer f.Close()
-
-	cfg := defaults()
-	if err := yaml.NewDecoder(f).Decode(cfg); err != nil {
-		return nil, fmt.Errorf("decode config: %w", err)
+	for _, key := range []string{"PROXY_RATE_LIMIT_RPS", "PROXY_RATE_LIMIT_BURST"} {
+		if os.Getenv(key) != "" {
+			return nil, fmt.Errorf("remove obsolete %s: the adapter no longer limits requests", key)
+		}
 	}
+	if value := os.Getenv("PROXY_STORE"); value != "" && value != "bolt" {
+		return nil, fmt.Errorf("unsupported PROXY_STORE: saved objects require a BoltDB file (PROXY_BOLT_PATH)")
+	}
+	for _, key := range []string{"PROXY_ETCD_ENDPOINTS", "PROXY_ETCD_DIAL_TIMEOUT"} {
+		if _, set := os.LookupEnv(key); set {
+			return nil, fmt.Errorf("remove obsolete %s: saved objects require a BoltDB file", key)
+		}
+	}
+	cfg := defaults()
 	applyEnvOverrides(cfg)
 	return cfg, nil
-}
-
-// LoadAuto loads from the PROXY_CONFIG file when set, otherwise from env + defaults.
-func LoadAuto() (*Config, error) {
-	if path := os.Getenv("PROXY_CONFIG"); path != "" {
-		return LoadFromFile(path)
-	}
-	return Load(), nil
 }
 
 func defaults() *Config {
@@ -239,10 +190,8 @@ func defaults() *Config {
 		Backends:     BackendsConfig{VictoriaLogs: BackendConfig{URL: defaultVLURL}},
 		FieldCache:   FieldCacheConfig{TTL: defaultFieldCacheTTL, MaxEntries: defaultFieldCacheMax},
 		Logging:      LoggingConfig{Level: defaultLogLevel, Format: defaultLogFormat},
-		Telemetry:    TelemetryConfig{ServiceName: defaultServiceName, ServiceVersion: defaultServiceVer},
 		SavedObjects: SavedObjectsConfig{BoltPath: defaultBoltPath, ScrollTTL: defaultScrollTTL},
 		Search:       SearchConfig{StreamThreshold: defaultStreamThresh},
-		Store:        StoreConfig{Backend: "bolt", EtcdDialTimeout: 5 * time.Second},
 		ESVersion:    defaultESVersion,
 	}
 }
@@ -255,37 +204,17 @@ func applyEnvOverrides(cfg *Config) {
 	setIntEnv("PROXY_FIELD_CACHE_MAX", &cfg.FieldCache.MaxEntries)
 	setStringEnv("PROXY_LOG_LEVEL", &cfg.Logging.Level)
 	setStringEnv("PROXY_LOG_FORMAT", &cfg.Logging.Format)
-	setStringEnv("PROXY_OTLP_ENDPOINT", &cfg.Telemetry.OTLPEndpoint)
-	setStringEnv("PROXY_SERVICE_NAME", &cfg.Telemetry.ServiceName)
-	setStringEnv("PROXY_SERVICE_VERSION", &cfg.Telemetry.ServiceVersion)
 	setStringEnv("PROXY_BOLT_PATH", &cfg.SavedObjects.BoltPath)
 	setDurationEnv("PROXY_SCROLL_TTL", &cfg.SavedObjects.ScrollTTL)
 	setIntEnv("PROXY_STREAM_THRESHOLD", &cfg.Search.StreamThreshold)
-	setFloatEnv("PROXY_RATE_LIMIT_RPS", &cfg.RateLimit.RPS)
-	setIntEnv("PROXY_RATE_LIMIT_BURST", &cfg.RateLimit.Burst)
-	setStringEnv("PROXY_STORE", &cfg.Store.Backend)
-	setDurationEnv("PROXY_ETCD_DIAL_TIMEOUT", &cfg.Store.EtcdDialTimeout)
 	setStringEnv("PROXY_ES_VERSION", &cfg.ESVersion)
-	if raw := os.Getenv("PROXY_ETCD_ENDPOINTS"); raw != "" {
-		cfg.Store.EtcdEndpoints = splitTrimmed(raw)
-	}
 	if rules := parseTenantsEnv(os.Getenv("PROXY_TENANTS")); rules != nil {
 		cfg.Tenants = rules
 	}
 }
 
-func splitTrimmed(raw string) []string {
-	var out []string
-	for _, part := range strings.Split(raw, ",") {
-		if part = strings.TrimSpace(part); part != "" {
-			out = append(out, part)
-		}
-	}
-	return out
-}
-
 // parseTenantsEnv reads "pattern=account[:project],..." into tenant rules.
-// Malformed entries are skipped; an empty value returns nil (keep config).
+// Malformed entries are skipped.
 func parseTenantsEnv(raw string) []TenantRule {
 	if raw == "" {
 		return nil
@@ -331,14 +260,6 @@ func setDurationEnv(key string, dst *time.Duration) {
 	if v := os.Getenv(key); v != "" {
 		if d, err := time.ParseDuration(v); err == nil {
 			*dst = d
-		}
-	}
-}
-
-func setFloatEnv(key string, dst *float64) {
-	if v := os.Getenv(key); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			*dst = f
 		}
 	}
 }

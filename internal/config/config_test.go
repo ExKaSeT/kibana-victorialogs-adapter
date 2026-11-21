@@ -1,13 +1,14 @@
 package config
 
 import (
-	"os"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestLoad_Defaults(t *testing.T) {
-	cfg := Load()
+	t.Setenv("PROXY_VL_URL", "")
+	cfg := mustLoad(t)
 	if cfg.Listen.Port != 9200 {
 		t.Errorf("default port = %d, want 9200", cfg.Listen.Port)
 	}
@@ -23,12 +24,12 @@ func TestLoad_Defaults(t *testing.T) {
 }
 
 func TestStreamThreshold(t *testing.T) {
-	if got := Load().Search.StreamThreshold; got != 1000 {
+	if got := mustLoad(t).Search.StreamThreshold; got != 1000 {
 		t.Errorf("default stream threshold = %d, want 1000", got)
 	}
 
 	t.Setenv("PROXY_STREAM_THRESHOLD", "250")
-	if got := Load().Search.StreamThreshold; got != 250 {
+	if got := mustLoad(t).Search.StreamThreshold; got != 250 {
 		t.Errorf("env stream threshold = %d, want 250", got)
 	}
 
@@ -39,62 +40,41 @@ func TestStreamThreshold(t *testing.T) {
 	}
 }
 
-func TestStoreBackendConfig(t *testing.T) {
-	cfg := Load()
-	if cfg.Store.Backend != "bolt" {
-		t.Errorf("default store backend = %q, want bolt", cfg.Store.Backend)
-	}
-
-	t.Setenv("PROXY_STORE", "etcd")
-	t.Setenv("PROXY_ETCD_ENDPOINTS", "http://e1:2379, http://e2:2379")
-	cfg = Load()
-	if cfg.Store.Backend != "etcd" {
-		t.Errorf("store backend = %q, want etcd", cfg.Store.Backend)
-	}
-	if len(cfg.Store.EtcdEndpoints) != 2 || cfg.Store.EtcdEndpoints[0] != "http://e1:2379" || cfg.Store.EtcdEndpoints[1] != "http://e2:2379" {
-		t.Errorf("etcd endpoints = %v, want two trimmed endpoints", cfg.Store.EtcdEndpoints)
-	}
-	if err := cfg.Validate(); err != nil {
-		t.Errorf("etcd config with endpoints must validate: %v", err)
-	}
-
-	c := defaults()
-	c.Store.Backend = "etcd"
-	if err := c.Validate(); err == nil {
-		t.Error("etcd backend without endpoints must fail validation")
-	}
-
-	c = defaults()
-	c.Store.Backend = "cassandra"
-	if err := c.Validate(); err == nil {
-		t.Error("unknown store backend must fail validation")
+func TestLegacySettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, value string
+	}{
+		{"YAML file", "PROXY_CONFIG", "/example/adapter.yaml"},
+		{"memory storage", "PROXY_STORE", "memory"},
+		{"etcd storage", "PROXY_STORE", "etcd"},
+		{"etcd endpoints", "PROXY_ETCD_ENDPOINTS", "http://example.invalid"},
+		{"empty etcd endpoints", "PROXY_ETCD_ENDPOINTS", ""},
+		{"etcd timeout", "PROXY_ETCD_DIAL_TIMEOUT", "1s"},
+		{"rate limit", "PROXY_RATE_LIMIT_RPS", "100"},
+		{"rate limit burst", "PROXY_RATE_LIMIT_BURST", "200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.env, tc.value)
+			cfg, err := Load()
+			if cfg != nil || err == nil || !strings.Contains(err.Error(), tc.env) {
+				t.Fatalf("Load() = %v, %v, want an error about %s", cfg, err, tc.env)
+			}
+		})
 	}
 }
 
-func TestRateLimitConfig(t *testing.T) {
-	cfg := Load()
-	if cfg.RateLimit.RPS != 0 {
-		t.Errorf("default rate limit rps = %v, want 0 (disabled)", cfg.RateLimit.RPS)
-	}
-
-	t.Setenv("PROXY_RATE_LIMIT_RPS", "12.5")
-	t.Setenv("PROXY_RATE_LIMIT_BURST", "40")
-	cfg = Load()
-	if cfg.RateLimit.RPS != 12.5 || cfg.RateLimit.Burst != 40 {
-		t.Errorf("rate limit = %+v, want 12.5/40", cfg.RateLimit)
-	}
-
-	c := defaults()
-	c.RateLimit.RPS = -1
-	if err := c.Validate(); err == nil {
-		t.Error("negative rps must fail validation")
+func TestLegacyBoltPath(t *testing.T) {
+	t.Setenv("PROXY_STORE", "bolt")
+	t.Setenv("PROXY_BOLT_PATH", "existing.db")
+	if got := mustLoad(t).SavedObjects.BoltPath; got != "existing.db" {
+		t.Errorf("BoltDB path = %q, want existing.db", got)
 	}
 }
 
 func TestTenantsFromEnv(t *testing.T) {
 	t.Setenv("PROXY_TENANTS", "team1-*=1:10, team2-*=2, audit=3:0")
 
-	cfg := Load()
+	cfg := mustLoad(t)
 	want := []TenantRule{
 		{IndexPattern: "team1-*", AccountID: 1, ProjectID: 10},
 		{IndexPattern: "team2-*", AccountID: 2, ProjectID: 0},
@@ -107,22 +87,6 @@ func TestTenantsFromEnv(t *testing.T) {
 		if cfg.Tenants[i] != w {
 			t.Errorf("tenants[%d] = %+v, want %+v", i, cfg.Tenants[i], w)
 		}
-	}
-}
-
-func TestTenantsFromYAML(t *testing.T) {
-	path := writeTempConfig(t, `
-tenants:
-  - index_pattern: "team1-*"
-    account_id: 1
-    project_id: 10
-`)
-	cfg, err := LoadFromFile(path)
-	if err != nil {
-		t.Fatalf("LoadFromFile: %v", err)
-	}
-	if len(cfg.Tenants) != 1 || cfg.Tenants[0].IndexPattern != "team1-*" || cfg.Tenants[0].AccountID != 1 || cfg.Tenants[0].ProjectID != 10 {
-		t.Fatalf("tenants = %+v, want team1-* 1:10", cfg.Tenants)
 	}
 }
 
@@ -145,7 +109,7 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	t.Setenv("PROXY_VL_URL", "http://vl:9428")
 	t.Setenv("PROXY_BOLT_PATH", "/tmp/test.db")
 
-	cfg := Load()
+	cfg := mustLoad(t)
 	if cfg.Listen.Port != 8080 {
 		t.Errorf("port = %d, want 8080", cfg.Listen.Port)
 	}
@@ -157,75 +121,18 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	}
 }
 
-func TestLoadFromFile(t *testing.T) {
-	path := writeTempConfig(t, `
-listen:
-  address: "127.0.0.1"
-  port: 9300
-backends:
-  victorialogs:
-    url: "http://vl-host:9428"
-`)
-
-	cfg, err := LoadFromFile(path)
-	if err != nil {
-		t.Fatalf("LoadFromFile: %v", err)
-	}
-	if cfg.Listen.Port != 9300 {
-		t.Errorf("port = %d, want 9300", cfg.Listen.Port)
-	}
-	if cfg.Backends.VictoriaLogs.URL != "http://vl-host:9428" {
-		t.Errorf("VL URL = %q", cfg.Backends.VictoriaLogs.URL)
-	}
-}
-
-func TestLoadFromFile_MissingFile(t *testing.T) {
-	_, err := LoadFromFile("/nonexistent/path.yaml")
-	if err == nil {
-		t.Error("expected error for missing file")
-	}
-}
-
-func TestLoadAuto_FileWhenEnvSet(t *testing.T) {
-	path := writeTempConfig(t, "listen:\n  port: 1234\n")
-	t.Setenv("PROXY_CONFIG", path)
-
-	cfg, err := LoadAuto()
-	if err != nil {
-		t.Fatalf("LoadAuto: %v", err)
-	}
-	if cfg.Listen.Port != 1234 {
-		t.Fatalf("port: want 1234 got %d", cfg.Listen.Port)
-	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("partial file should overlay defaults and validate: %v", err)
-	}
-}
-
-func TestLoadAuto_EnvOnlyWhenUnset(t *testing.T) {
-	t.Setenv("PROXY_CONFIG", "")
-
-	cfg, err := LoadAuto()
-	if err != nil {
-		t.Fatalf("LoadAuto: %v", err)
-	}
-	if cfg.Listen.Port != defaultListenPort {
-		t.Fatalf("port: want %d got %d", defaultListenPort, cfg.Listen.Port)
-	}
-}
-
 func TestESVersion(t *testing.T) {
-	if got := Load().ESVersion; got != defaultESVersion {
-		t.Errorf("default es_version = %q, want %q", got, defaultESVersion)
+	if got := mustLoad(t).ESVersion; got != "8.19.25" {
+		t.Errorf("default ES version = %q, want 8.19.25", got)
 	}
 
 	t.Setenv("PROXY_ES_VERSION", "9.1.0")
-	if got := Load().ESVersion; got != "9.1.0" {
+	if got := mustLoad(t).ESVersion; got != "9.1.0" {
 		t.Errorf("env es_version = %q, want 9.1.0", got)
 	}
 
 	t.Setenv("PROXY_ES_VERSION", "nine")
-	c := Load()
+	c := mustLoad(t)
 	if err := c.Validate(); err == nil {
 		t.Error("non-semver es_version must fail validation")
 	}
@@ -261,18 +168,11 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-func writeTempConfig(t *testing.T, content string) string {
+func mustLoad(t *testing.T) *Config {
 	t.Helper()
-	f, err := os.CreateTemp("", "config-*.yaml")
+	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Remove(f.Name()) })
-	if _, err := f.WriteString(content); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return f.Name()
+	return cfg
 }

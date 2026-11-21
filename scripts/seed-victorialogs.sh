@@ -55,10 +55,10 @@ for ((i = 0; i < COUNT; i++)); do
   errt=${app_errtypes[$((i % ${#app_errtypes[@]}))]}
   ts=$(rfc3339 $((now - i * 5)))
   if [[ -n "$errt" ]]; then
-    printf '{"_time":"%s","_msg":"%s","log_type":"application","namespace":"shop","service":"%s","level":"%s","logger":"com.shop.%s","thread":"http-nio-exec-%d","trace_id":"%08x","latency_ms":%d,"error_type":"%s"}\n' \
+    printf '{"_time":"%s","_msg":"%s","log_type":"application","namespace":"shop","service":"%s","level":"%s","logger":"example.shop.%s","thread":"http-nio-exec-%d","trace_id":"%08x","latency_ms":%d,"error_type":"%s"}\n' \
       "$ts" "$msg" "$svc" "$level" "$svc" $((i % 16)) $((i * 2654435761 & 0xffffffff)) $(( (i * 17 % 1200) + 50 )) "$errt" >>"$payload"
   else
-    printf '{"_time":"%s","_msg":"%s","log_type":"application","namespace":"shop","service":"%s","level":"%s","logger":"com.shop.%s","thread":"http-nio-exec-%d","trace_id":"%08x","latency_ms":%d}\n' \
+    printf '{"_time":"%s","_msg":"%s","log_type":"application","namespace":"shop","service":"%s","level":"%s","logger":"example.shop.%s","thread":"http-nio-exec-%d","trace_id":"%08x","latency_ms":%d}\n' \
       "$ts" "$msg" "$svc" "$level" "$svc" $((i % 16)) $((i * 2654435761 & 0xffffffff)) $(( (i * 17 % 1200) + 50 )) >>"$payload"
   fi
 done

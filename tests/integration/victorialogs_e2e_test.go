@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/backend"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/proxy"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/backend"
+	"example.com/kibana-victorialogs-adapter/internal/proxy"
+	"example.com/kibana-victorialogs-adapter/internal/query"
 )
 
 // TestVictoriaLogs_EndToEnd ingests realistic Istio access logs and application
@@ -142,7 +142,7 @@ func sampleLogs(runID string) []map[string]any {
 		doc := map[string]any{
 			"_time": ts(i), "_msg": "application event " + e.level,
 			"itest_id": runID, "log_type": "application", "namespace": "shop", "service": svc,
-			"level": e.level, "logger": "com.shop." + svc, "latency_ms": 20 + i*5,
+			"level": e.level, "logger": "example.shop." + svc, "latency_ms": 20 + i*5,
 		}
 		if e.errType != "" {
 			doc["error_type"] = e.errType

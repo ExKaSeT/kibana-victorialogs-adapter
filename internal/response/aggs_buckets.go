@@ -151,6 +151,9 @@ func formatGlobalBucket(results map[string][]AggRow, spec AggSpecInfo, path []st
 func formatComposite(results map[string][]AggRow, spec AggSpecInfo, path []string, disc string, filter map[string]string) map[string]any {
 	parts := append(append([]string{}, path...), spec.GroupPart)
 	rows := matchingRows(results[discKey(parts, disc)], filter)
+	if len(spec.SubAggs) == 0 {
+		return formatCompositePage(rows, spec)
+	}
 	fields := stringsSplit(spec.GroupPart)
 	out := make([]map[string]any, 0, len(rows))
 	var after map[string]any

@@ -4,34 +4,33 @@
 # smoke-tests it, captures the result, and tears the stack down (-v).
 #
 # Usage (normally driven by the script):
-#   KIBANA_TAG=8.17.0 ES_VERSION=8.17.0 \
+#   KIBANA_TAG=8.19.25 ES_VERSION=8.19.25 \
 #     docker compose -f docker/docker-compose.kibana-matrix.yml up -d --build
 services:
   victorialogs:
-    image: victoriametrics/victoria-logs:latest
-    container_name: kibana-matrix-vl
+    image: victoriametrics/victoria-logs:v1.54.0
     command:
       - "-storageDataPath=/victoria-logs-data"
       - "-retentionPeriod=1d"
       - "-retention.maxDiskSpaceUsageBytes=512MB"
     ports:
-      - "9428:9428"
+      - "127.0.0.1:${MATRIX_VL_PORT:-9428}:9428"
     networks:
       - matrix
 
   proxy:
     build:
       context: ..
-      dockerfile: docker/Dockerfile
-    container_name: kibana-matrix-proxy
     environment:
       PROXY_VL_URL: "http://victorialogs:9428"
       PROXY_LISTEN_ADDR: "0.0.0.0"
       PROXY_PORT: "9200"
       PROXY_BOLT_PATH: "/data/savedobjects.db"
-      PROXY_ES_VERSION: "${ES_VERSION:-8.17.0}"
+      PROXY_ES_VERSION: "${ES_VERSION:-8.19.25}"
+    volumes:
+      - savedobjects:/data
     ports:
-      - "9200:9200"
+      - "127.0.0.1:${MATRIX_PROXY_PORT:-9200}:9200"
     depends_on:
       victorialogs:
         condition: service_started
@@ -39,20 +38,44 @@ services:
       - matrix
 
   kibana:
-    image: "kibana:${KIBANA_TAG:-8.17.0}"
-    container_name: kibana-matrix-kibana
+    image: "docker.elastic.co/kibana/kibana:${KIBANA_TAG:-8.19.25}"
     ports:
-      - "5601:5601"
+      - "127.0.0.1:${MATRIX_KIBANA_PORT:-5601}:5601"
     environment:
-      ELASTICSEARCH_HOSTS: "http://proxy:9200"
+      ELASTICSEARCH_HOSTS: '["http://proxy:9200"]'
       # Speed up the boot in a single-node, no-security lab.
       XPACK_SECURITY_ENABLED: "false"
-      XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY: "ffffffffffffffffffffffffffffffff"
+      TELEMETRY_ENABLED: "false"
     depends_on:
       proxy:
         condition: service_started
     networks:
       - matrix
+
+  checks:
+    profiles: [checks]
+    image: golangci/golangci-lint:v2.12.2
+    working_dir: /src
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        go mod tidy -diff
+        go mod verify
+        go vet ./...
+        golangci-lint run ./...
+        go test -count=1 -v -race -cover -tags=integration ./...
+    environment:
+      GOFLAGS: "-buildvcs=false"
+      PROXY_VL_URL: "http://victorialogs:9428"
+      ADAPTER_TEST_URL: "http://proxy:9200"
+      KIBANA_TEST_URL: "http://kibana:5601"
+    volumes:
+      - ..:/src:ro
+    networks:
+      - matrix
+
+volumes:
+  savedobjects:
 
 networks:
   matrix:

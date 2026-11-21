@@ -1,0 +1,24 @@
+# Allow only inputs used to compile the binary and embed the API specification.
+**
+!go.mod
+!go.sum
+!openapi.go
+!docs/
+!docs/openapi.yaml
+!cmd/
+!cmd/**/
+!cmd/**/*.go
+!internal/
+!internal/**/
+!internal/**/*.go
+**/*_test.go
+**/.git
+**/.env*
+**/secrets
+**/secrets/**
+**/*.db*
+**/*.bolt*
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/cache"
+	"example.com/kibana-victorialogs-adapter/internal/cache"
 )
 
 func TestRegistry_DefaultEndpoints(t *testing.T) {
@@ -42,6 +42,19 @@ func TestRegistry_RootInfo(t *testing.T) {
 	for _, want := range []string{`"tagline"`, "You Know, for Search", `"number":"8.17.0"`, `"build_flavor":"default"`, `"cluster_name"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("root info body missing %q: %s", want, body)
+		}
+	}
+}
+
+func TestRegistry_DefaultVersion(t *testing.T) {
+	r := NewRegistry(RegistryConfig{})
+	for _, path := range []string{"/", "/_nodes"} {
+		rec := httptest.NewRecorder()
+		if err := r.Handler(path)(rec, httptest.NewRequest(http.MethodGet, path, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(rec.Body.String(), `"8.19.25"`) {
+			t.Errorf("%s: want version 8.19.25, got %s", path, rec.Body.String())
 		}
 	}
 }

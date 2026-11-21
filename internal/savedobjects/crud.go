@@ -3,11 +3,13 @@ package savedobjects
 import (
 	"encoding/json"
 	"fmt"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 func (s *Store) Get(index, id string) (*Record, error) {
 	var rec *Record
-	err := s.engine.View(func(tx Tx) error {
+	err := s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(index))
 		if b == nil {
 			return ErrNotFound
@@ -28,7 +30,7 @@ func (s *Store) Get(index, id string) (*Record, error) {
 
 func (s *Store) Put(index, id string, source json.RawMessage) (*Record, error) {
 	var rec *Record
-	err := s.engine.Update(func(tx Tx) error {
+	err := s.db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(index))
 		if err != nil {
 			return err
@@ -45,7 +47,7 @@ func (s *Store) Put(index, id string, source json.RawMessage) (*Record, error) {
 }
 
 func (s *Store) Delete(index, id string) error {
-	return s.engine.Update(func(tx Tx) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(index))
 		if b == nil {
 			return ErrNotFound
@@ -56,7 +58,7 @@ func (s *Store) Delete(index, id string) error {
 
 func (s *Store) Update(index, id string, partial json.RawMessage) (*Record, error) {
 	var rec *Record
-	err := s.engine.Update(func(tx Tx) error {
+	err := s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(index))
 		if b == nil {
 			return ErrNotFound
@@ -85,7 +87,7 @@ func (s *Store) Update(index, id string, partial json.RawMessage) (*Record, erro
 
 // loadPrev returns the existing record for id (zero-valued Record if absent or
 // corrupt). The zero Record means a new document will start at version 1.
-func loadPrev(b Bucket, id string) Record {
+func loadPrev(b *bolt.Bucket, id string) Record {
 	v := b.Get([]byte(id))
 	if v == nil {
 		return Record{}
@@ -97,7 +99,7 @@ func loadPrev(b Bucket, id string) Record {
 
 // writeRecord persists a new Record built by bumping prev's counters.
 // Record serialization cannot realistically fail, so json.Marshal error is dropped.
-func writeRecord(b Bucket, id string, source json.RawMessage, prev Record) (*Record, error) {
+func writeRecord(b *bolt.Bucket, id string, source json.RawMessage, prev Record) (*Record, error) {
 	r := Record{
 		ID:          id,
 		Source:      source,

@@ -1,58 +1,166 @@
 package metadata
 
-import "net/http"
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+
+	"example.com/kibana-victorialogs-adapter/internal/logfields"
+)
 
 const (
 	esTimeField = "@timestamp"
 	vlTimeField = "_time"
 )
 
-// internalVLFields are VictoriaLogs bookkeeping fields not surfaced to Kibana.
-// _time is excluded here because it is advertised as @timestamp instead.
-var internalVLFields = map[string]bool{"_stream": true, "_stream_id": true, vlTimeField: true}
+// _time is advertised as @timestamp. The other fields are adapter metadata.
+var internalVLFields = map[string]bool{"_id": true, "_stream": true, "_stream_id": true, vlTimeField: true, logfields.EmptyFields: true}
 
-func (r *Registry) fieldCaps(w http.ResponseWriter, _ *http.Request) error {
-	// The response formatter maps VL _time -> @timestamp, so always advertise the
-	// time field as a date; a Kibana data view needs it for time-based Discover.
-	fieldsMap := map[string]any{
-		esTimeField: fieldCapEntry("date", r.streams),
+type fieldCapability struct {
+	Type                 string   `json:"type"`
+	Searchable           bool     `json:"searchable"`
+	Aggregatable         bool     `json:"aggregatable"`
+	Indices              []string `json:"indices,omitempty"`
+	NonSearchableIndices []string `json:"non_searchable_indices,omitempty"`
+	NonAggregateIndices  []string `json:"non_aggregatable_indices,omitempty"`
+}
+
+func (r *Registry) fieldCaps(w http.ResponseWriter, req *http.Request) error {
+	fields, err := requestedFields(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid field capabilities body", "status": http.StatusBadRequest})
+		return nil
 	}
-
-	if r.cache != nil {
-		if fields, err := r.cache.Get(); err == nil {
-			for _, f := range fields {
-				if internalVLFields[f.Name] {
-					continue
-				}
-				// VictoriaLogs does not report types; treat log fields as keyword
-				// so Discover can filter and aggregate on them.
-				esType := vlTypeToES(f.Type)
-				if esType == "text" {
-					esType = "keyword"
-				}
-				fieldsMap[f.Name] = fieldCapEntry(esType, r.streams)
-			}
+	selector := metadataIndexSelector(req.URL.Path, "/_field_caps")
+	mappings := r.declaredMappings(selector)
+	indices := make([]string, 0, len(mappings)+len(r.streams))
+	caps := make(map[string]map[string]fieldCapability)
+	for index, mapping := range mappings {
+		indices = append(indices, index)
+		addFieldCaps(caps, index, ParseMappingFields(mapping), fields)
+	}
+	fallback := r.unmappedStreams(selector, mappings)
+	if len(fallback) > 0 {
+		inferred := r.inferredMapping()
+		for _, index := range fallback {
+			indices = append(indices, index)
+			addFieldCaps(caps, index, inferred, fields)
 		}
 	}
-
-	// ES _field_caps includes the matched indices at the top level; Kibana's data
-	// view creation reads indices[0], so this must be present and non-empty.
-	writeJSON(w, http.StatusOK, map[string]any{
-		"indices": r.streams,
-		"fields":  fieldsMap,
-	})
+	finishFieldCaps(caps)
+	slices.Sort(indices)
+	writeJSON(w, http.StatusOK, map[string]any{"indices": indices, "fields": caps})
 	return nil
 }
 
-func fieldCapEntry(esType string, streams []string) map[string]any {
-	return map[string]any{
-		esType: map[string]any{
-			"type":                     esType,
-			"searchable":               true,
-			"aggregatable":             esType != "text",
-			"indices":                  streams,
-			"non_searchable_indices":   []any{},
-			"non_aggregatable_indices": []any{},
-		},
+func requestedFields(req *http.Request) (string, error) {
+	if req.Body == nil || req.Body == http.NoBody {
+		return req.URL.Query().Get("fields"), nil
+	}
+	var body struct {
+		Fields []string `json:"fields"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if fields := req.URL.Query().Get("fields"); fields != "" {
+		return fields, nil
+	}
+	return strings.Join(body.Fields, ","), nil
+}
+
+func (r *Registry) unmappedStreams(selector string, mappings map[string]json.RawMessage) []string {
+	var indices []string
+	for _, stream := range r.streams {
+		if _, declared := mappings[stream]; !declared && (len(mappings) == 0 || matchesPattern(stream, selector)) {
+			indices = append(indices, stream)
+		}
+	}
+	return indices
+}
+
+func (r *Registry) inferredMapping() map[string]MappingField {
+	properties := map[string]MappingField{esTimeField: {Type: "date"}}
+	if r.cache == nil {
+		return properties
+	}
+	fields, _ := r.cache.Get()
+	for _, field := range fields {
+		if internalVLFields[field.Name] || field.Name == esTimeField {
+			continue
+		}
+		typ := vlTypeToES(field.Type)
+		if typ == "text" {
+			typ = "keyword"
+		}
+		properties[field.Name] = MappingField{Type: typ}
+	}
+	return properties
+}
+
+func addFieldCaps(caps map[string]map[string]fieldCapability, index string, fields map[string]MappingField, selector string) {
+	for name, field := range fields {
+		if internalVLFields[name] || !matchesPattern(name, selector) {
+			continue
+		}
+		typ := field.Type
+		if typ == "constant_keyword" || typ == "wildcard" {
+			typ = "keyword"
+		}
+		if caps[name] == nil {
+			caps[name] = make(map[string]fieldCapability)
+		}
+		capability := caps[name][typ]
+		capability.Type = typ
+		capability.Indices = append(capability.Indices, index)
+		searchable, aggregatable := field.capabilities()
+		if !searchable {
+			capability.NonSearchableIndices = append(capability.NonSearchableIndices, index)
+		}
+		if !aggregatable {
+			capability.NonAggregateIndices = append(capability.NonAggregateIndices, index)
+		}
+		caps[name][typ] = capability
+	}
+}
+
+func (field MappingField) capabilities() (searchable, aggregatable bool) {
+	indexed := field.Index == nil || *field.Index
+	docValues := field.DocValues == nil || *field.DocValues
+	switch field.Type {
+	case "object", "nested", "binary":
+		return false, false
+	case "text":
+		return indexed, field.Fielddata
+	case "geo_point":
+		return indexed, docValues
+	default:
+		return indexed || docValues, docValues
+	}
+}
+
+func finishFieldCaps(caps map[string]map[string]fieldCapability) {
+	for _, byType := range caps {
+		for typ, capability := range byType {
+			count := len(capability.Indices)
+			capability.Searchable = len(capability.NonSearchableIndices) == 0
+			capability.Aggregatable = len(capability.NonAggregateIndices) == 0
+			if len(byType) == 1 {
+				capability.Indices = nil
+			}
+			if len(capability.NonSearchableIndices) == count {
+				capability.NonSearchableIndices = nil
+			}
+			if len(capability.NonAggregateIndices) == count {
+				capability.NonAggregateIndices = nil
+			}
+			slices.Sort(capability.Indices)
+			slices.Sort(capability.NonSearchableIndices)
+			slices.Sort(capability.NonAggregateIndices)
+			byType[typ] = capability
+		}
 	}
 }

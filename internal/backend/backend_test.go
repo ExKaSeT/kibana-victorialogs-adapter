@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/tenant"
+	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
 
 func TestVLBackend_Query(t *testing.T) {

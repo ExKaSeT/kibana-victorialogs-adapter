@@ -1,6 +1,10 @@
 package savedobjects
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	bolt "go.etcd.io/bbolt"
+)
 
 const aliasBucket = "_aliases"
 
@@ -16,7 +20,7 @@ type AliasOp struct {
 }
 
 func (s *Store) SetAlias(alias, index string) error {
-	return s.engine.Update(func(tx Tx) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
 		b, err := tx.CreateBucketIfNotExists([]byte(aliasBucket))
 		if err != nil {
 			return err
@@ -26,7 +30,7 @@ func (s *Store) SetAlias(alias, index string) error {
 }
 
 func (s *Store) DeleteAlias(alias string) error {
-	return s.engine.Update(func(tx Tx) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(aliasBucket))
 		if b == nil {
 			return nil
@@ -37,7 +41,7 @@ func (s *Store) DeleteAlias(alias string) error {
 
 func (s *Store) Aliases() map[string]string {
 	out := map[string]string{}
-	_ = s.engine.View(func(tx Tx) error {
+	_ = s.db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(aliasBucket))
 		if b == nil {
 			return nil

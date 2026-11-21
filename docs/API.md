@@ -1,16 +1,17 @@
 ---
-title: "API Reference — Kibana-VictoriaLogs Adapter"
+title: "API Reference — kibana-victorialogs-adapter"
 type: project-doc
 status: current
-last_checked: 2026-07-31
+last_checked: 2026-11-24
 ---
 
 # API Reference
 
-The adapter exposes an Elasticsearch-shaped HTTP API so a stock Kibana /
-OpenSearch Dashboards client boots against it without modification. This is the
-human-readable reference; the machine-readable contract is served at
-`GET /openapi.yaml` ([openapi.yaml](openapi.yaml)) and is the canonical source.
+The adapter exposes a subset of the Elasticsearch HTTP API for Kibana.
+See the [verified stack and workflows](../README.md#tested-versions).
+
+The machine-readable endpoint reference is served at
+`GET /openapi.yaml`. [OpenAPI specification](openapi.yaml)
 
 Every response carries `X-Elastic-Product: Elasticsearch` (set by the
 `proxy.ElasticProduct` middleware) and the root / `_nodes` stubs report the
@@ -19,25 +20,12 @@ checks.
 
 ## How requests are routed
 
-The `PathClassifier` maps each request to one of five routes. Everything outside
-these routes returns a 404 JSON body.
-
-```mermaid
-flowchart TD
-    REQ[Incoming HTTP Request] --> CL{PathClassifier}
-    CL -->|".kibana*  /api/saved_objects/*<br>_bulk _mget _pit _reindex _tasks<br>root /_search (PIT)"| SO[Saved-object engine<br>bolt / memory / etcd]
-    CL -->|"/_security/*"| SEC[Security stub]
-    CL -->|"POST */_search  */_msearch<br>*/_async_search  */_search/scroll"| VL[VictoriaLogs<br>ES DSL → LogsQL]
-    CL -->|"/  /_cluster/*  /_nodes<br>/_xpack /_license /_ml /_cat<br>/_mapping /_field_caps /_resolve<br>templates / data streams / ILM / SLM"| META[In-process metadata stubs]
-    CL -->|everything else| NF[404 JSON]
-```
-
 | Route | Trigger | Backend |
 |---|---|---|
-| Saved objects | `/.kibana*`, `/api/saved_objects/*`, and SO/migration ops (`/_alias*`, `/_pit`, `/_reindex`, `/_tasks*`, `/_mget`, root `POST /_search` (pit), root `/_bulk`) | Saved-object engine (`bolt` / `memory` / `etcd`) |
+| Saved objects | `/.kibana*`, `/api/saved_objects/*`, and SO/migration ops (`/_alias*`, `/_pit`, `/_reindex`, `/_tasks*`, `/_mget`, root `POST /_search` (pit), root `/_bulk`) | Embedded bbolt database |
 | Security | `/_security/*` | `metadata.SecurityHandler` stub |
-| Log query | `POST <index>/_search`, `*/_msearch`, `*/_async_search`, `*/_search/scroll`; `GET/DELETE /_async_search/*` | VictoriaLogs (ES DSL → LogsQL) |
-| Metadata | `/`, `/_cluster/*`, `/_nodes`, `/_xpack`, `/_license`, `/_ml`, `/_cat`, `/_resolve`, `/_stats`, index templates / component templates / data streams / ILM / SLM / snapshots / rollup / enrich / remote, and index-scoped `*/_field_caps`, `*/_stats`, `*/_mapping` | In-process ES-compatible stubs |
+| Log query | Indexed `_search`, root and indexed `_msearch`, `_async_search`, scroll continuation, and the partial ES\|QL endpoints `/_query` and `/_query/async` | Translated log reads against VictoriaLogs |
+| Metadata | Logical log index declarations, default search fields, field capabilities, and compatibility responses for cluster metadata such as `/_nodes`, `/_license`, ILM, snapshots, and templates | Stored mappings and settings, cached field discovery, or stubs depending on the endpoint |
 | Default | everything else | 404 JSON |
 
 ## Translated surface (ES → LogsQL)
@@ -46,14 +34,64 @@ flowchart TD
 
 | Method & path | Support | Notes |
 |---|---|---|
-| `POST /{index}/_search` | **translated** | Query DSL → LogsQL; aggs attach one VL `stats` query per bucket node. `size >= PROXY_STREAM_THRESHOLD` streams hits to the wire. |
+| `POST /{index}/_search` | **translated** | Query DSL → LogsQL. Supports sort tuples, `from`/`size`, `search_after`, and collapse on scalar fields. Plain hit requests can stream. |
 | `POST /_search` | **savedobjects** | Root search is a saved-object PIT search (no VL call). |
-| `POST /{index}/_msearch` | **translated** | NDJSON header/body pairs; each pair reuses the full `_search` path. Returns a single `application/json` object `{"responses":[...]}` with one ES response per pair. |
+| `POST /_msearch`, `POST /{index}/_msearch` | **translated** | NDJSON header/body pairs. Each pair reuses the indexed search execution path and yields an independent result in `{"responses":[...]}`. |
 | `POST /{index}/_async_search` | **translated** | Executed synchronously and returned in the `_async_search` envelope (`is_running=false`). |
-| `GET /_async_search/{id}` | **stubbed** | Returns a completed envelope. |
-| `DELETE /_async_search/{id}` | **stubbed** | `{ "acknowledged": true }`. |
+| `GET /_async_search/{id}` | **stubbed** | Returns a completed envelope with empty hits. Submission executes synchronously and saves no result for retrieval. |
+| `DELETE /_async_search/{id}` | **stubbed** | Acknowledges the request. There is no running job to cancel. |
 | `POST /_search/scroll` | **translated** | Scroll contexts expire after `PROXY_SCROLL_TTL` (default `1m`). |
-| `POST /_query`, `POST /_query/async` | **partial** | ES\|QL — `FROM \| WHERE (comparisons, LIKE, IN, AND/OR/NOT) \| STATS \| SORT \| EVAL (arithmetic) \| LIMIT` (plus the `filter` time window) translates to VictoriaLogs and returns an ES\|QL `{columns, values}` table; WHERE grouping-parens/other functions are rejected with a typed `unsupported_feature`. See [roadmap](roadmap.md). |
+| `POST /_query`, `POST /_query/async` | **partial** | Limited ES\|QL translation returns a `{columns, values}` table. See [ES\|QL limitations](#esql-limitations). |
+
+Each `_msearch` item selects a VictoriaLogs tenant using its NDJSON header index
+and the first matching `PROXY_TENANTS` rule. When the header omits the index,
+an indexed request uses the URL index and a root request uses the default
+`logs` selector. A single item spanning multiple tenants returns an
+`unsupported_feature` error in that item. Other items in the same batch can
+query their own tenants. Each adapter connects to one VictoriaLogs URL.
+
+For a single concrete `_msearch` target other than `logs` or `_all`,
+routed by `PROXY_TENANTS` to a non-default VictoriaLogs tenant, an empty
+result triggers an existence check. A declaration
+via `PUT /{index}` or any retained row in that tenant makes the target available.
+Otherwise the item returns `index_not_found_exception` with status 404. Set
+`ignore_unavailable: true` in the NDJSON header to accept an empty result.
+
+Log searches with sorting or pagination scan the matching VictoriaLogs rows once
+and retain up to `from + size` results or collapse group representatives. A sort
+can use several scalar keys, each with its own direction. Date sorts use the
+logical index mapping and return epoch milliseconds for `date` and epoch
+nanoseconds for `date_nanos` by default. `_doc` uses a stable numeric surrogate
+derived from the hit identity. Pass a returned tuple back unchanged as
+`search_after` with `from=0`. The adapter limits `from + size` to 10,000.
+With collapse and `search_after`, sort only on the collapse field. Collapse selects the
+first hit in each group under the requested sort and retains the uncollapsed
+matching total. Collapse supports a single representative per group.
+Legacy scroll uses the backend timestamp order and requires `from=0` with
+no `search_after` or `collapse`.
+
+Highlighting is limited to exact keyword `match_phrase` values in requested
+fields. Ordered, aggregated, scroll, highlighted, and integer-total requests use
+buffered search.
+
+### ES|QL limitations
+
+Kibana sends Elasticsearch Query DSL for Classic Discover with KQL. ES|QL uses a
+separate API and has open compatibility failures in Discover and Dashboard.
+[ES|QL comparison results](compatibility/TEST-SPEC-STATUS.md)
+
+- The parser accepts `FROM`, a subset of `WHERE` (simple comparisons, `LIKE`,
+  `IN`, and Boolean operators), one sort field, arithmetic `EVAL`, `KEEP`
+  projection, and `LIMIT`. `STATS` requires explicit aliases and supports
+  `COUNT`, `AVG`, `SUM`, `MIN`, and `MAX`.
+- `FROM` accepts an index label without applying it to the VictoriaLogs query.
+  It provides no index or tenant scoping. Named parameters such as
+  `?_tstart` and `?_tend` and parenthesized Boolean groups in `WHERE` are
+  unsupported. Invalid stages return HTTP 400 `unsupported_feature`.
+- The request's Query DSL `filter` can supply a time window. If translation
+  of the remaining filter fails, the handler falls back to an unfiltered
+  LogsQL base. Do not rely on ES|QL filters for isolation.
+- `/_query/async` executes synchronously and wraps the completed result.
 
 ### Saved-object APIs
 
@@ -63,21 +101,46 @@ flowchart TD
 | `GET /api/saved_objects/{type}/{id}` | **savedobjects** |
 | `POST /_bulk` | **savedobjects** (index/create/update/delete ops) |
 | `POST /_mget` | **savedobjects** |
-| `POST/DELETE /_pit` | **savedobjects** |
+| `POST /.kibana*/_pit`, `DELETE /_pit` | **savedobjects** |
 | `POST /_reindex` | **savedobjects** |
-| `GET /_task/{id}` | **savedobjects** (stub) |
+| `GET /_tasks/{id}` | **savedobjects** (stub) |
 | `GET /_alias`, `POST /_aliases` | **savedobjects** |
 
-### Metadata APIs (all stubbed)
+Send logs directly to VictoriaLogs. The adapter's `/_bulk` writes saved
+objects. On logical log indices, `_update_by_query` and `_delete_by_query`
+return zero updated or deleted documents and leave VictoriaLogs data intact.
+
+### Metadata APIs
+
+`PUT /{index}` accepts `mappings.properties` for a logical log index. The adapter
+persists the declaration and uses it for field capabilities, sorting, and
+type-aware query translation.
+
+`PUT /{index}/_settings` accepts the flat `index.query.default_field` setting
+as a field name or list of field names. It is stored per log index. A `null`
+value restores the default search across log fields. Kibana's fieldless
+`multi_match` uses this setting when present.
 
 `GET /`, `/_cluster/health`, `/_nodes`, `/_xpack`, `/_license`, `/_ml`,
 `/_cat/indices`, `/_resolve/index/{name}`, `/_index_template/{name}`,
 `/_component_template/{name}`, `/_data_stream/{name}`, `/_ilm/policy/{name}`,
 `/_slm/policy/{name}`, `/_snapshot`, `/_rollup`, `/_enrich`, `/_remote`,
-`/{index}/_mapping`, `/{index}/_stats`.
+`/{index}/_stats`.
 
-`GET /{index}/_field_caps` is **translated**: it exposes VictoriaLogs fields
-(via `/select/logsql/field_names`) with `_time` surfaced as `@timestamp` (date).
+These endpoints provide compatibility responses. Elasticsearch cluster
+administration, lifecycle policies, snapshots, ML, and index templates do not
+manage VictoriaLogs.
+
+`GET /{index}/_mapping` returns declared mappings for matching indices.
+`GET/POST /{index}/_field_caps` groups capabilities by type and applies the
+`fields` selector from the URL or POST body. Indices without a matching
+declaration can use cached VictoriaLogs fields, with `_time` surfaced as
+`@timestamp` (`date`).
+
+Type-aware translation supports scalar Boolean and numeric matches, text matches
+and word wildcards, keyword ranges, and date range bounds with `format` and
+`time_zone`. Store custom date fields in a consistently ordered ISO format in
+UTC for VictoriaLogs comparisons.
 
 ### Security APIs (all stubbed)
 
@@ -86,8 +149,9 @@ flowchart TD
 | `GET /_security/_authenticate` | Returns a stubbed user so Kibana's auth probe succeeds. |
 | `POST /_security/_has_privileges` | Returns all-true privileges so Kibana's UI is ungated. |
 
-The adapter performs no real authentication; terminate authn/authz at the
-ingress / LB in front of it.
+The adapter does not authenticate or authorize requests. Enforce access
+control outside the adapter. `PROXY_TENANTS` routes requests by index name.
+It does not grant or deny access to those names.
 
 ### Admin endpoints
 
@@ -96,33 +160,38 @@ ingress / LB in front of it.
 | `GET /health` | Liveness probe. |
 | `GET /health/ready` | Readiness probe (checks VictoriaLogs; 503 while draining or VL unreachable). |
 | `GET /metrics` | Prometheus exposition. |
-| `GET /_savedobjects/backup` | Consistent BoltDB snapshot; **501** on non-bolt engines (use `etcdctl snapshot save` for etcd). |
+| `GET /_savedobjects/backup` | Consistent, restorable snapshot of the bbolt database. |
 | `GET /openapi.yaml` | This OpenAPI specification. |
 
 ## Query DSL coverage
 
-Translated families (full table and LogsQL mapping in
-[RFC.md](RFC.md#translated-query-types)):
+Supported query families:
 
 - **Match-all / none:** `match_all`, `match_none` (short-circuits to empty).
 - **Term-level:** `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`,
   `regexp`, `fuzzy`.
-- **Boolean:** `bool` (`must`/`filter` conjunctive, `should`, `must_not`).
+- **Boolean:** `bool` with `must`, `filter`, `should`, and `must_not`.
+  `minimum_should_match` accepts counts, percentages, and conditional rules.
+  Without an explicit threshold, `should` requires a match when the bool has
+  no `must` or `filter`. Intermediate thresholds that expand beyond 256 KiB
+  of LogsQL return `unsupported_feature`.
 - **Full-text:** `match`, `match_phrase`, `match_phrase_prefix`,
   `match_bool_prefix`, `multi_match`, `combined_fields`, `simple_query_string`.
 - **Lucene string:** `query_string` (best-effort, field-aware).
 - **Wrappers:** `constant_score`, `function_score`, `boosting`, `dis_max`
   (delegate to inner query; boost/scoring ignored).
 
+`match_phrase` uses exact equality for keyword values. Fieldless `multi_match`
+uses the declared `index.query.default_field` when set. Fuzzy matching uses a
+regex approximation.
+
 `_time` / `@timestamp` ranges are extracted to LogsQL `start` / `end` with ES
 date-math (`now-15m`, `now-7d`, `now-1M`).
 
 ## Aggregation coverage
 
-`query.BuildAggPlan` emits one VictoriaLogs `stats` query per bucket node,
-carrying that node's metric children as positional `__m<i>` columns; the plan is
-**validated before any VL fetch**, so an unsupported agg fails the whole request
-with no partial results. Full table in [RFC.md](RFC.md#translated-aggregation-types).
+The planner validates aggregations before fetching hits and groups VictoriaLogs
+queries by bucket path.
 
 - **Bucket (group):** `terms`, `date_histogram`, `histogram`,
   `auto_date_histogram`, `multi_terms`, `composite` (+`after` cursor), `global`.
@@ -138,6 +207,26 @@ with no partial results. Full table in [RFC.md](RFC.md#translated-aggregation-ty
   `cumulative_sum`, `moving_avg`, `serial_diff`, the `*_bucket` reductions
   (`avg_bucket`, `sum_bucket`, `min_bucket`, `max_bucket`, `stats_bucket`,
   `extended_stats_bucket`, `percentiles_bucket`), `bucket_sort`.
+
+Date histograms honor fixed and calendar intervals, time zones, offsets,
+common date formats, minimum counts, and extended bounds. Child metrics and
+buckets require an `@timestamp` histogram whose bucket boundaries VictoriaLogs
+can reproduce over the requested window. Histograms on custom date fields,
+with a nonzero histogram `offset`, or with incompatible calendar or time zone
+boundaries use raw date grouping. That path supports counts and supported
+pipeline aggregations. Requests for child metrics or buckets on that path
+return `unsupported_feature`. Date histograms are limited to 65,536 buckets.
+
+Terms supports ordering by key, count, and a direct child metric. The adapter
+uses all matching groups to compute `sum_other_doc_count`. With
+`min_doc_count: 0`, the key universe comes from the routed VictoriaLogs tenant,
+including keys outside the query's time window.
+
+Leaf composite aggregations with terms sources expand JSON-encoded arrays,
+deduplicate each document's keys, and page over the mapped key types with
+`after_key`. The adapter reads distinct raw tuples from VictoriaLogs and keeps
+the requested page of buckets. With VictoriaLogs' string storage, a literal
+keyword in JSON array notation has the same representation as an array.
 
 ## Error model
 
@@ -156,17 +245,16 @@ All errors are ES-shaped JSON bodies:
 
 | Category | HTTP | `error.type` | When |
 |---|---|---|---|
-| Unsupported feature | 400 | `unsupported_feature` | ES query / aggregation has no LogsQL equivalent. Carries `kind` (`query` / `aggregation` / `pipeline-agg`), `feature`, and `reason` in the WARN log line; counted as `translation_errors_total{category="unsupported"}`. |
-| Parse / malformed body | 400 | `status_exception` | JSON or NDJSON body failed to parse. Counted as `translation_errors_total{category="parse"}`. |
-| Backend failure | 502 | `status_exception` | VictoriaLogs error. Counted in `backend_errors_total`. |
-| Rate limited | 429 | — | Per-client-IP token bucket exhausted; carries `Retry-After`. Counted in `rate_limited_total`. |
+| Unsupported feature | 400 | `unsupported_feature` | The adapter has no translation for the ES query or aggregation. The WARN log records `kind` (`query` / `aggregation` / `pipeline-agg`), `feature`, and `reason`. The error increments `kibana_proxy_translation_errors_total{error_type="unsupported"}`. |
+| Parse / malformed body | 400 | `status_exception` | JSON or NDJSON body failed to parse. Counted as `kibana_proxy_translation_errors_total{error_type="parse"}`. |
+| Invalid search window or cursor | 400 | `illegal_argument_exception` | Invalid `from`, `size`, or `search_after`. |
+| Invalid mapped field value | 400 | Type-specific, e.g. `number_format_exception` | The query value does not match the declared field type. |
+| Backend failure | 502 | `status_exception` | VictoriaLogs error. Counted in `kibana_proxy_backend_errors_total`. |
 
 ### Structured unsupported-feature set
 
-These have no LogsQL equivalent as of VictoriaLogs **v1.52.0** and are rejected
-with `unsupported_feature`. The set is **pinned to VL v1.52.0** per the
-capability spike on 2026-07-23; upgrading VictoriaLogs may unlock some and
-should trigger a re-spike (see [RFC.md](RFC.md#spike-findings--victorialogs-v1520-2026-07-23)).
+For the known query and aggregation features below, the adapter returns
+`unsupported_feature`.
 
 - **Queries:** `ids`, `intervals`, `terms_set`, `nested`, `has_child`,
   `has_parent`, `span_*`, `geo_*`, `more_like_this`, `script`, `script_score`,
@@ -179,26 +267,24 @@ should trigger a re-spike (see [RFC.md](RFC.md#spike-findings--victorialogs-v152
   `string_stats`, `weighted_avg`, `median_absolute_deviation`, `t_test`, `rate`,
   `sampler` / `diversified_sampler` / `random_sampler`, `ip_prefix`,
   `time_series`, `variable_width_histogram`, `boxplot`, `scripted_metric`,
-  `top_metrics` (no `any_value` / `first_value` stats function in VL v1.52.0).
+  `top_metrics`.
 
 ## `PROXY_ES_VERSION` pairing rules
 
-Kibana validates both the **product** handshake (`X-Elastic-Product:
-Elasticsearch` header) and the **version** reported by `GET /` and `/_nodes`.
-The reported ES version is deployment config — `PROXY_ES_VERSION`
-(default `8.17.0`, validated `^\d+\.\d+\.\d+$`).
-
-- **Share the major** with the Kibana major.
-- **Report a minor ≤ Kibana's minor** (Kibana refuses to connect to a
-  newer-major or newer-minor backend).
-- Set `PROXY_ES_VERSION` to match the Kibana you deploy.
+Kibana checks the product and version reported by the adapter.
+`PROXY_ES_VERSION` changes the version string in `GET /` and `/_nodes`.
+Its default is `8.19.25`. Changing this setting does not implement APIs
+from another Elasticsearch release.
 
 | Kibana line | Status | Action |
 |---|---|---|
-| **8.17.x** | Verified | Default. Boots standalone, `overall: available` (196/196 plugins). |
-| **8.x (other)** | Works | Set `PROXY_ES_VERSION` to the matching `8.x.y`. |
-| **9.x** | Needs verification | Set `PROXY_ES_VERSION=9.x.y`; not yet exercised by the matrix harness. |
-| **7.17.x** | Unsupported | Requires the Kibana 7.17 saved-object migration (not implemented). |
+| **8.19.25** | Tested profile | Use the default `PROXY_ES_VERSION`. |
+| **Other 8.x** | Unverified on the current adapter | Run the comparison suite for the target version before relying on it. Historical 8.17 checks do not establish current compatibility. |
+| **9.x** | Unverified | Requires validation of the startup, saved-object, and query contracts for that version. |
+| **7.17.x** | Unsupported | The adapter lacks the 7.17 saved-object migration flow. |
+
+Security, Detection Engine, Fleet, APM, ML, Alerting, and Upgrade Assistant
+workflows are outside the adapter's supported scope.
 
 ## Response shape (translated `_search`)
 
@@ -219,14 +305,38 @@ The reported ES version is deployment config — `PROXY_ES_VERSION`
 }
 ```
 
-`_time` is mapped to `@timestamp`; the matching `total` is recovered via a
-dedicated `stats count()` pipeline so it is exact (not an estimate); multi-level
-aggregation trees are reassembled from the per-node stats results by
-`response.FormatAggsMulti`. Honored request parameters: `size`, `from` /
-`search_after`, `sort`, `rest_total_hits_as_int`, `track_total_hits`.
+`_time` is mapped to `@timestamp`. For ingestion that supplies a non-empty string
+`_id`, the adapter uses it as the hit ID and removes it from `_source`. Other
+hits have a generated ID. When requested, `rest_total_hits_as_int=true` returns
+`hits.total` as an integer. The adapter obtains the matching count from the
+ordered scan or a dedicated `stats count()` pipeline. Multi-level aggregation
+trees are reassembled from the per-node stats results by
+`response.FormatAggsMulti`. Only the Boolean `track_total_hits: false`
+opts out of counting. Numeric caps are treated as requests for the exact
+count.
+
+### Empty keyword strings
+
+VictoriaLogs drops empty strings from stored log rows. To preserve an explicit
+empty string for Classic KQL, add the reserved `_kvl_empty_fields` array when
+writing the log to VictoriaLogs. Its elements are the full field names whose
+input values are exactly `""`. Use dotted paths for flattened fields. Omit the
+array when there are no empty strings. Omit names for null and missing values,
+the reserved array itself, and the timestamp, ID, and stream metadata fields.
+
+```json
+{"status":"","http.extension":"","_kvl_empty_fields":["status","http.extension"]}
+```
+
+The adapter uses the array for `exists` and exact empty-string filters,
+restores the empty fields in `_source`, and hides the array from hit sources
+and field capabilities. Declare a field in the logical mapping if it only
+occurs with empty values. Rows previously ingested without this metadata
+retain VictoriaLogs' original missing-field representation.
+For fieldless searches over all stored values, use `index.query.default_field`
+to limit the search to user fields when the array is present.
 
 ## References
 
-- [openapi.yaml](openapi.yaml) — canonical machine-readable contract (served at `GET /openapi.yaml`).
-- [RFC.md](RFC.md) — query/agg coverage matrix, Kibana version support, NFRs.
+- [openapi.yaml](openapi.yaml) — machine-readable endpoint reference (served at `GET /openapi.yaml`).
 - [architecture.md](architecture.md) — system design and translation pipeline.

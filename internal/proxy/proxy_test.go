@@ -4,15 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -20,13 +20,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/backend"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/metadata"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/metrics"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/query"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/response"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/savedobjects"
-	"github.com/ekarisky/kibana-victorialogs-adapter/internal/tenant"
+	"example.com/kibana-victorialogs-adapter/internal/backend"
+	"example.com/kibana-victorialogs-adapter/internal/metadata"
+	"example.com/kibana-victorialogs-adapter/internal/metrics"
+	"example.com/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/response"
+	"example.com/kibana-victorialogs-adapter/internal/savedobjects"
+	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
 
 type recordingVL struct {
@@ -111,6 +111,27 @@ func TestProxy_MatchNoneShortCircuits(t *testing.T) {
 	}
 	if v := testutil.ToFloat64(m.TranslationErrors.WithLabelValues("unsupported")); v != 0 {
 		t.Errorf("unsupported errors = %v, want 0 (match_none is not unsupported)", v)
+	}
+}
+
+func TestProxy_MatchNoneRetainsExtendedBounds(t *testing.T) {
+	p, _ := newTestProxy(t)
+	body := `{"size":0,"query":{"match_none":{}},"aggs":{"per_day":{"date_histogram":{"field":"@timestamp","fixed_interval":"1d","min_doc_count":0,"format":"yyyy-MM-dd","extended_bounds":{"min":"2026-01-01","max":"2026-01-02"}}}}}`
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/logs/_search", strings.NewReader(body)))
+	var result struct {
+		Aggregations map[string]response.ESAggBuckets `json:"aggregations"`
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	buckets := result.Aggregations["per_day"].Buckets
+	if len(buckets) != 2 || buckets[0].KeyAsString != "2026-01-01" || buckets[1].KeyAsString != "2026-01-02" ||
+		buckets[0].DocCount != 0 || buckets[1].DocCount != 0 {
+		t.Fatalf("empty histogram = %#v", buckets)
 	}
 }
 
@@ -800,7 +821,7 @@ func TestExecuteSearch_RespectsSizeAndReportsAccurateTotal(t *testing.T) {
 	p := newSearchProxy(vl)
 
 	body := []byte(`{"size":2,"query":{"term":{"service":"checkout"}}}`)
-	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body)
+	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body, "logs")
 
 	if out.status != http.StatusOK {
 		t.Fatalf("status = %d, msg = %s", out.status, out.msg)
@@ -822,7 +843,7 @@ func TestExecuteSearch_TrackTotalHitsFalseSkipsCountQuery(t *testing.T) {
 	p := newSearchProxy(vl)
 
 	body := []byte(`{"track_total_hits":false,"query":{"match_all":{}}}`)
-	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body)
+	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body, "logs")
 
 	if out.status != http.StatusOK {
 		t.Fatalf("status = %d, msg = %s", out.status, out.msg)
@@ -847,7 +868,7 @@ func TestExecuteSearch_SizeZeroFetchesNoHits(t *testing.T) {
 	p := newSearchProxy(vl)
 
 	body := []byte(`{"size":0,"query":{"match_all":{}}}`)
-	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body)
+	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body, "logs")
 
 	if out.status != http.StatusOK {
 		t.Fatalf("status = %d, msg = %s", out.status, out.msg)
@@ -866,7 +887,7 @@ func TestExecuteSearch_MissingQueryDefaultsToMatchAll(t *testing.T) {
 
 	// ES treats a body with no "query" as match_all; the adapter must not reject it as 400.
 	body := []byte(`{"size":0,"track_total_hits":false}`)
-	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body)
+	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body, "logs")
 
 	if out.status != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (missing query is match_all), msg = %s", out.status, out.msg)
@@ -900,7 +921,7 @@ func TestExecuteSearch_TopLevelTopHits(t *testing.T) {
 	p := newSearchProxy(vl)
 
 	body := []byte(`{"size":0,"aggs":{"top":{"top_hits":{"size":2,"sort":[{"@timestamp":"desc"}]}}}}`)
-	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body)
+	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body, "logs")
 
 	if out.status != http.StatusOK {
 		t.Fatalf("status = %d, msg = %s", out.status, out.msg)
@@ -929,7 +950,7 @@ func TestExecuteSearch_NestedTopHitsInTerms(t *testing.T) {
 	p := newSearchProxy(vl)
 
 	body := []byte(`{"size":0,"aggs":{"by_svc":{"terms":{"field":"service"},"aggs":{"top":{"top_hits":{"size":1,"sort":[{"@timestamp":"desc"}]}}}}}}`)
-	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body)
+	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body, "logs")
 
 	if out.status != http.StatusOK {
 		t.Fatalf("status = %d, msg = %s", out.status, out.msg)
@@ -1239,36 +1260,59 @@ func TestOpenAPIRoute(t *testing.T) {
 	}
 }
 
-func TestAwaitSignalDrains(t *testing.T) {
+func TestServeDrainsBeforeReturning(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	gate := &ShutdownGate{}
-	srv := &http.Server{
-		Addr:    "127.0.0.1:0",
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }),
-	}
-
-	called := false
-	done := make(chan struct{})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	})}
+	draining := make(chan struct{})
+	srv.RegisterOnShutdown(func() { close(draining) })
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, srv, ln, gate) }()
+	result := make(chan error, 1)
 	go func() {
-		AwaitSignal(srv, gate, func(ctx context.Context) error {
-			called = true
-			return nil
-		}, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-		close(done)
+		resp, err := http.Get("http://" + ln.Addr().String())
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				err = fmt.Errorf("response status %d", resp.StatusCode)
+			}
+		}
+		result <- err
 	}()
-
-	time.Sleep(10 * time.Millisecond)
-	_ = syscall.Kill(syscall.Getpid(), syscall.SIGTERM)
-
 	select {
-	case <-done:
+	case <-started:
 	case <-time.After(2 * time.Second):
-		t.Fatal("AwaitSignal did not return")
+		t.Fatal("request did not reach handler")
 	}
-	if !gate.Active() {
-		t.Fatal("gate should be active after signal")
+	cancel()
+	select {
+	case <-draining:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start draining")
 	}
-	if !called {
-		t.Fatal("onShutdown callback not invoked")
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned while request was active: %v", err)
+	default:
+	}
+	release <- struct{}{}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || !gate.Active() {
+		t.Fatalf("shutdown returned %v, gate active = %v", err, gate.Active())
 	}
 }
 
@@ -1425,7 +1469,11 @@ func TestSearchStreamDisabledByZeroThreshold(t *testing.T) {
 	vl := &streamVL{}
 	p := newStreamProxy(vl, 0)
 
-	rec := doSearch(t, p, `{"size":100000,"query":{"match_all":{}}}`)
+	body := `{"size":10000,"query":{"match_all":{}}}`
+	if p.shouldStream(httptest.NewRequest(http.MethodPost, "/logs/_search", nil), []byte(body)) {
+		t.Fatal("zero threshold should disable streaming for a valid large request")
+	}
+	rec := doSearch(t, p, body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
 	}
@@ -1457,7 +1505,7 @@ func TestSearchWithAggsNeverStreams(t *testing.T) {
 }
 
 // scrollVL mimics VictoriaLogs' /select/logsql/query semantics for paging tests:
-// it returns rows whose _time falls inside [start, end] (inclusive), in ascending
+// it returns rows whose _time falls inside [start, end), in ascending
 // _time order, capped at limit (limit <= 0 means unbounded — the behaviour the
 // scroll bug relied on). Every call is recorded so tests can assert the window
 // and limit each continuation sent downstream.
@@ -1484,7 +1532,7 @@ func (m *scrollVL) Query(_ context.Context, logsql string, start, end time.Time,
 		if !start.IsZero() && row.t.Before(start) {
 			continue
 		}
-		if !end.IsZero() && row.t.After(end) {
+		if !end.IsZero() && !row.t.Before(end) {
 			continue
 		}
 		selected = append(selected, row.ndjson)
@@ -1570,7 +1618,7 @@ func TestSearch_ScrollContinuationAdvances(t *testing.T) {
 	if !contCall.start.Equal(wantStart) {
 		t.Errorf("continuation start = %v, want %v (cursor+1ns)", contCall.start, wantStart)
 	}
-	wantEnd := time.Date(2026, 7, 3, 1, 0, 5, 0, time.UTC)
+	wantEnd := time.Date(2026, 7, 3, 1, 0, 5, 1, time.UTC)
 	if !contCall.end.Equal(wantEnd) {
 		t.Errorf("continuation end = %v, want %v (original window preserved)", contCall.end, wantEnd)
 	}
