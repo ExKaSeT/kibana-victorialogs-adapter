@@ -287,7 +287,7 @@ var aggUnsupportedReasons = map[string]string{
 	"median_absolute_deviation": "no MAD function in VictoriaLogs",
 	"t_test":                    "no statistical test engine in the proxy",
 	"rate":                      "no rate pipeline in the proxy",
-	"sampler":                   "no sampling in VictoriaLogs",
+	"sampler":                   "only top-level sampling for leaf field statistics is supported",
 	"diversified_sampler":       "no sampling in VictoriaLogs",
 	"random_sampler":            "no sampling in VictoriaLogs",
 	"ip_prefix":                 "no prefix-based IP bucketing in VictoriaLogs",

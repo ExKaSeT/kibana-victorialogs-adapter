@@ -37,6 +37,7 @@ docker run -d --name kibana-victorialogs-adapter \
   --add-host host.docker.internal:host-gateway \
   -p 127.0.0.1:9200:9200 \
   -e PROXY_VL_URL=http://host.docker.internal:9428 \
+  -e GOMEMLIMIT=1GiB \
   --mount type=volume,source=adapter-data,target=/data \
   kibana-victorialogs-adapter
 curl --fail http://127.0.0.1:9200/health/ready

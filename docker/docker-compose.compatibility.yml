@@ -27,6 +27,7 @@ services:
     build:
       context: ..
     environment:
+      GOMEMLIMIT: "1GiB"
       PROXY_VL_URL: http://victorialogs:9428
       PROXY_ES_VERSION: "8.19.25"
       PROXY_TENANTS: "test=17:25,index_1=31:1,index_2=31:2,index_3=31:3,index_*=31:4,test_date_filter=32:1,test_bool_msm=32:2,test1=33:1,test2=33:2,test3=33:3"

@@ -2,6 +2,9 @@ package logfields
 
 import "encoding/json"
 
+// Message is the VictoriaLogs field that holds the log message.
+const Message = "_msg"
+
 // EmptyFields records explicit empty strings that VictoriaLogs drops on ingestion.
 const EmptyFields = "_kvl_empty_fields"
 

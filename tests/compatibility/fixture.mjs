@@ -254,7 +254,9 @@ async function checkFixture(backend, {
       'fixture document IDs');
   }
   const caps = await request(backend, `/${index}/_field_caps?fields=*`);
-  for (const [name, type] of Object.entries(types)) {
+  for (const [name, definition] of Object.entries(types)) {
+    const declaredType = typeof definition === 'string' ? definition : definition.type;
+    const type = inferTypes && name !== '@timestamp' ? 'text' : declaredType;
     const field = caps.fields[name];
     if (inferTypes && (portableNumericFields.includes(name) || portableFieldTypes.includes(name))) {
       assert.ok(Object.values(field ?? {}).some(({ searchable }) => searchable), `searchable ${name}`);

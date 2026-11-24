@@ -116,6 +116,26 @@ return zero updated or deleted documents and leave VictoriaLogs data intact.
 persists the declaration and uses it for field capabilities, sorting, and
 type-aware query translation.
 
+For indices without a declared mapping, the adapter exposes discovered string
+fields as `text` with an aggregatable `.keyword` subfield and no `ignore_above`
+threshold. A real field with the same name takes precedence over the generated
+subfield. The VictoriaLogs field list provides names, so declare types such as
+numeric and boolean when the data view needs them. `@timestamp` is still a date.
+Field discovery uses the default VictoriaLogs tenant. Existing filters on the
+parent field use text matching. Use the `.keyword` subfield for exact matching.
+
+Declared keyword multi-fields are resolved to the parent scalar value for
+filters and field statistics. For example, `container.labels.sage_env.keyword`
+can serve Discover's **Top values** and **+ / −** while the parent remains a
+searchable `text` field. `ignore_above` applies to the keyword value in
+UTF-16 code units, without removing the parent text. Values are derived at
+query time. Store the parent field in VictoriaLogs and pass the original
+Elasticsearch `{"mappings": {"properties": ...}}` to `PUT /{index}`. The
+request replaces that logical index's declared mapping, so include the
+fields that its data view already uses. Keyword multi-fields containing
+arrays or explicit empty values and sorting on virtual subfields are outside
+this support.
+
 `PUT /{index}/_settings` accepts the flat `index.query.default_field` setting
 as a field name or list of field names. It is stored per log index. A `null`
 value restores the default search across log fields. Kibana's fieldless
@@ -135,7 +155,9 @@ manage VictoriaLogs.
 `GET/POST /{index}/_field_caps` groups capabilities by type and applies the
 `fields` selector from the URL or POST body. Indices without a matching
 declaration can use cached VictoriaLogs fields, with `_time` surfaced as
-`@timestamp` (`date`).
+`@timestamp` (`date`) and `_msg` as searchable `text`. The Kibana
+**IS ONE OF** filter can match a phrase within an `_msg` value. Declare
+`_msg` as `keyword` on a logical index to compare the entire message instead.
 
 Type-aware translation supports scalar Boolean and numeric matches, text matches
 and word wildcards, keyword ranges, and date range bounds with `format` and
@@ -188,10 +210,36 @@ regex approximation.
 `_time` / `@timestamp` ranges are extracted to LogsQL `start` / `end` with ES
 date-math (`now-15m`, `now-7d`, `now-1M`).
 
+### Visual filters in Kibana
+
+The **Add filter** editor creates Query DSL clauses independently of the KQL
+input. For `_msg` discovered as `text`, a phrase can match within a longer
+message. For `keyword`, the phrase matches the entire field value.
+
+| Operator | Selection |
+|---|---|
+| **IS** | One phrase must match (`match_phrase`). |
+| **IS NOT** | Excludes rows that match that phrase. Rows where the field is missing remain eligible. |
+| **IS ONE OF** | At least one phrase from the list must match. A list with one value selects the same rows as **IS** with that value. |
+| **IS NOT ONE OF** | Excludes rows that match any listed phrase. A list with one value selects the same rows as **IS NOT** with that value. Rows where the field is missing remain eligible. |
+| **EXISTS** | The field has an indexed value, regardless of whether the value matches a phrase. |
+| **DOES NOT EXIST** | The field has no indexed value. For explicit empty strings, see the [ingestion contract](#empty-keyword-strings). |
+
+On the comparison fixture, a single Bootstrap phrase returns one row with
+either **IS** or **IS ONE OF**. Adding the OOMKilled phrase to **IS ONE OF**
+returns two rows. The corresponding negated filters leave four and three
+rows. The same report covers positive and negative existence checks.
+[Visual filter results](compatibility/TEST-SPEC-STATUS.md)
+
 ## Aggregation coverage
 
 The planner validates aggregations before fetching hits and groups VictoriaLogs
 queries by bucket path.
+
+Discover's top-level `sampler` supports leaf field statistics, including
+`terms` and `value_count` for **Top values**. If the matching logs exceed
+`shard_size`, the adapter samples the most recent events within the routed
+backend; Elasticsearch sampling uses relevance per shard.
 
 - **Bucket (group):** `terms`, `date_histogram`, `histogram`,
   `auto_date_histogram`, `multi_terms`, `composite` (+`after` cursor), `global`.
@@ -265,7 +313,7 @@ For the known query and aggregation features below, the adapter returns
   `significant_terms` / `significant_text`, `top_hits` (under date_histogram; top-level, terms- and histogram-nested are supported), `nested` /
   `reverse_nested` / `children` / `parent`, `geo_*`, `matrix_stats`,
   `string_stats`, `weighted_avg`, `median_absolute_deviation`, `t_test`, `rate`,
-  `sampler` / `diversified_sampler` / `random_sampler`, `ip_prefix`,
+  `diversified_sampler` / `random_sampler`, `ip_prefix`,
   `time_series`, `variable_width_histogram`, `boxplot`, `scripted_metric`,
   `top_metrics`.
 

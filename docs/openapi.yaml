@@ -36,7 +36,7 @@ info:
     - **Aggregations:** `top_hits` under `date_histogram`, `nested`/`reverse_nested`/`children`/`parent`,
       `significant_terms`/`significant_text`, `geo_*`, `matrix_stats`,
       `string_stats`, `weighted_avg`, `median_absolute_deviation`, `t_test`,
-      `rate`, `sampler`/`diversified_sampler`/`random_sampler`, `ip_prefix`,
+      `rate`, `diversified_sampler`/`random_sampler`, `ip_prefix`,
       `time_series`, `variable_width_histogram`, `boxplot`, `scripted_metric`, `top_metrics`,
       and script pipelines (`bucket_script`, `bucket_selector`, `moving_fn`,
       `bucket_correlation`, `bucket_count_ks_test`).

@@ -36,19 +36,12 @@ func (r *Registry) fieldCaps(w http.ResponseWriter, req *http.Request) error {
 	}
 	selector := metadataIndexSelector(req.URL.Path, "/_field_caps")
 	mappings := r.declaredMappings(selector)
-	indices := make([]string, 0, len(mappings)+len(r.streams))
+	fieldsByIndex := r.LogFields(selector, mappings)
+	indices := make([]string, 0, len(fieldsByIndex))
 	caps := make(map[string]map[string]fieldCapability)
-	for index, mapping := range mappings {
+	for index, definitions := range fieldsByIndex {
 		indices = append(indices, index)
-		addFieldCaps(caps, index, ParseMappingFields(mapping), fields)
-	}
-	fallback := r.unmappedStreams(selector, mappings)
-	if len(fallback) > 0 {
-		inferred := r.inferredMapping()
-		for _, index := range fallback {
-			indices = append(indices, index)
-			addFieldCaps(caps, index, inferred, fields)
-		}
+		addFieldCaps(caps, index, definitions, fields)
 	}
 	finishFieldCaps(caps)
 	slices.Sort(indices)
@@ -82,23 +75,22 @@ func (r *Registry) unmappedStreams(selector string, mappings map[string]json.Raw
 	return indices
 }
 
-func (r *Registry) inferredMapping() map[string]MappingField {
-	properties := map[string]MappingField{esTimeField: {Type: "date"}}
-	if r.cache == nil {
-		return properties
+// LogFields resolves the field definitions used by both discovery and search.
+func (r *Registry) LogFields(selector string, mappings map[string]json.RawMessage) map[string]map[string]MappingField {
+	result := make(map[string]map[string]MappingField, len(mappings))
+	for index, raw := range mappings {
+		result[index] = ParseMappingFields(raw)
 	}
-	fields, _ := r.cache.Get()
-	for _, field := range fields {
-		if internalVLFields[field.Name] || field.Name == esTimeField {
-			continue
+	if r != nil {
+		if streams := r.unmappedStreams(selector, mappings); len(streams) > 0 {
+			fields := make(map[string]MappingField)
+			flattenMappingFields(fields, "", "", r.inferredProperties())
+			for _, index := range streams {
+				result[index] = fields
+			}
 		}
-		typ := vlTypeToES(field.Type)
-		if typ == "text" {
-			typ = "keyword"
-		}
-		properties[field.Name] = MappingField{Type: typ}
 	}
-	return properties
+	return result
 }
 
 func addFieldCaps(caps map[string]map[string]fieldCapability, index string, fields map[string]MappingField, selector string) {

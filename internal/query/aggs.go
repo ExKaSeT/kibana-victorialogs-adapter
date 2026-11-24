@@ -233,7 +233,11 @@ func BuildAggPlan(base string, opts AggPlanOpts, specs []AggSpec) ([]AggQuery, [
 	p := &aggPlanner{base: base, opts: opts, drafts: map[string]*aggDraft{}}
 	out := make([]AggSpec, len(specs))
 	for i := range specs {
-		s, err := p.walk(specs[i], nil)
+		walk := p.walk
+		if specs[i].Kind == "sampler" {
+			walk = p.walkSampler
+		}
+		s, err := walk(specs[i], nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -247,12 +251,14 @@ func BuildAggPlan(base string, opts AggPlanOpts, specs []AggSpec) ([]AggQuery, [
 }
 
 type aggPlanner struct {
-	base      string
-	opts      AggPlanOpts
-	condChain []string
-	drafts    map[string]*aggDraft
-	order     []string
-	metricN   int
+	base       string
+	opts       AggPlanOpts
+	condChain  []string
+	sampleKey  string
+	sampleSize int
+	drafts     map[string]*aggDraft
+	order      []string
+	metricN    int
 }
 
 type aggDraft struct {
@@ -265,6 +271,7 @@ type aggDraft struct {
 	ignoreBase  bool   // global agg: aggregate over all docs, ignoring the query
 	ignoreTime  bool
 	extraFilter string
+	sampleSize  int
 }
 
 func (p *aggPlanner) walk(s AggSpec, path []string) (AggSpec, error) {
@@ -333,11 +340,14 @@ func (p *aggPlanner) annotateMetric(s *AggSpec, path []string) {
 // every descendant of a conditional bucket keeps its own result set.
 func (p *aggPlanner) draft(parts []string) *aggDraft {
 	disc := strings.Join(p.condChain, " AND ")
+	if p.sampleKey != "" {
+		disc = p.sampleKey
+	}
 	key := joinKey(parts, disc)
 	if d, ok := p.drafts[key]; ok {
 		return d
 	}
-	d := &aggDraft{parts: parts, disc: disc}
+	d := &aggDraft{parts: parts, disc: disc, sampleSize: p.sampleSize}
 	p.drafts[key] = d
 	p.order = append(p.order, key)
 	return d
@@ -363,6 +373,9 @@ func (d *aggDraft) build(base string) AggQuery {
 	}
 	var sb strings.Builder
 	sb.WriteString(filter)
+	if d.sampleSize > 0 {
+		fmt.Fprintf(&sb, " | sort by (_time desc, _stream_id, _msg, _id) limit %d", d.sampleSize)
+	}
 	sb.WriteString(" | stats ")
 	if len(d.parts) > 0 {
 		fmt.Fprintf(&sb, "by (%s) ", strings.Join(d.parts, ", "))

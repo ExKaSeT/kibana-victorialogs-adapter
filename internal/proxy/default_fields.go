@@ -52,16 +52,15 @@ func (p *Proxy) updateLogIndexSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) logTranslator(index string) *query.Translator {
-	return p.logTranslatorWithFieldTypes(index, p.logFieldTypes(index))
+	return p.logTranslatorWithFieldTypes(index, logFieldTypes(p.metadata.LogFields(index, p.logIndexMappings(index))))
 }
 
-func (p *Proxy) logTranslatorWithFieldTypes(index string, fieldTypes map[string]string) *query.Translator {
-	if p.savedobjects == nil {
-		return p.translator
-	}
+func (p *Proxy) logTranslatorWithFieldTypes(index string, fieldTypes map[string]string, keywordSubfields ...string) *query.Translator {
 	var fields map[string][]string
-	if settings := p.savedobjects.Store.IndexMeta(index).Settings; len(settings) > 0 {
-		_ = json.Unmarshal(settings, &fields)
+	if p.savedobjects != nil {
+		if settings := p.savedobjects.Store.IndexMeta(index).Settings; len(settings) > 0 {
+			_ = json.Unmarshal(settings, &fields)
+		}
 	}
-	return p.translator.WithLogFields(fields[defaultFieldSetting], fieldTypes)
+	return p.translator.WithLogFields(fields[defaultFieldSetting], fieldTypes, keywordSubfields...)
 }

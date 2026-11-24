@@ -163,7 +163,9 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 		// must still use the backend order it expects.
 		page.sort = nil
 	}
-	fieldTypes := p.logFieldTypes(index)
+	fieldsByIndex := p.metadata.LogFields(index, p.logIndexMappings(index))
+	r = r.WithContext(withKeywordSubfields(r.Context(), fieldsByIndex))
+	fieldTypes := logFieldTypes(fieldsByIndex)
 	if page.requiresOrdering() {
 		applyLogSortMapping(fieldTypes, &page)
 		if err := validateLogCursor(page); err != nil {
@@ -176,7 +178,7 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 	}
 	specs, _ := query.ParseAggs(stripped)
 
-	translator := p.logTranslatorWithFieldTypes(index, fieldTypes)
+	translator := p.logTranslatorWithFieldTypes(index, fieldTypes, keywordSubfieldNames(r.Context())...)
 	logsql, err := translator.Translate(stripped)
 	noMatches := errors.Is(err, query.ErrMatchNone)
 	if err != nil && !noMatches {
@@ -242,6 +244,9 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 		}
 		p.attachNestedTopHits(r, resp.Aggs, annotated, logsql, tr, index)
 	}
+	if r.URL.Query().Get("scroll") != "" {
+		logsql = materializeKeywordSubfields(logsql, keywordSubfields(r.Context()), true)
+	}
 	return searchOutcome{resp: resp, logsql: logsql, tr: tr, status: http.StatusOK}
 }
 
@@ -249,7 +254,7 @@ func (p *Proxy) fetchPage(ctx context.Context, logsql string, tr query.TimeRange
 	if page.size == 0 || !page.requiresOrdering() {
 		return p.fetchHits(ctx, logsql, tr, page.size, index)
 	}
-	body, err := p.vl.Query(ctx, logsql, tr.Start, tr.End, 0)
+	body, err := p.queryLogs(ctx, logsql, tr.Start, tr.End, 0, true)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +280,7 @@ func (p *Proxy) fetchHits(ctx context.Context, logsql string, tr query.TimeRange
 	if size == 0 {
 		return emptySearchResponse(), nil
 	}
-	vlBody, err := p.vl.Query(ctx, logsql, tr.Start, tr.End, size)
+	vlBody, err := p.queryLogs(ctx, logsql, tr.Start, tr.End, size, true)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +311,7 @@ func (p *Proxy) totalCount(ctx context.Context, logsql string, tr query.TimeRang
 	if base == "" {
 		base = "*"
 	}
-	body, err := p.vl.Query(ctx, base+" | stats count() as count", tr.Start, tr.End, 0)
+	body, err := p.queryLogs(ctx, base+" | stats count() as count", tr.Start, tr.End, 0, false)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		return 0
@@ -372,7 +377,9 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 		stripped = body
 	}
 	index := extractIndex(r.URL.Path)
-	logsql, err := p.logTranslator(index).Translate(stripped)
+	fieldsByIndex := p.metadata.LogFields(index, p.logIndexMappings(index))
+	r = r.WithContext(withKeywordSubfields(r.Context(), fieldsByIndex))
+	logsql, err := p.logTranslatorWithFieldTypes(index, logFieldTypes(fieldsByIndex), keywordSubfieldNames(r.Context())...).Translate(stripped)
 	if err != nil {
 		if errors.Is(err, query.ErrMatchNone) {
 			writeJSON(w, http.StatusOK, emptySearchResponse())
@@ -389,7 +396,7 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 	}
 
 	page, _ := parseLogPage(r, body)
-	vlBody, err := p.vl.Query(r.Context(), logsql, tr.Start, tr.End, page.size)
+	vlBody, err := p.queryLogs(r.Context(), logsql, tr.Start, tr.End, page.size, true)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		writeJSONError(w, http.StatusBadGateway, err.Error())
@@ -469,7 +476,7 @@ func (p *Proxy) attachAggregations(r *http.Request, resp *response.ESSearchRespo
 }
 
 func (p *Proxy) fetchAggRows(r *http.Request, logsql string, tr query.TimeRange) ([]response.AggRow, bool) {
-	body, err := p.vl.Query(r.Context(), logsql, tr.Start, tr.End, 0)
+	body, err := p.queryLogs(r.Context(), logsql, tr.Start, tr.End, 0, false)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		return nil, false

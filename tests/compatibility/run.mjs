@@ -5,6 +5,8 @@ import { chromium } from 'playwright';
 import { aggregationCases } from './aggregations.mjs';
 import { breakdownFixture, classicHistogramFixture, dashboardDiscoverFixture, dashboardPieFixture, dashboardTimeFixture, fixture, gridFixture, prepareMappedUI, prepareUI, relativeTimeFixture, request, timeFixture, waitUntil } from './fixture.mjs';
 import { dateNanosSort, dateNanosSource } from './date-nanos.mjs';
+import { discoverFilterEditor, filterEditorFixture } from './discover-filter-editor.mjs';
+import { discoverMultiField, inferredMultiFieldFixture, multiFieldFixture, prepareMultiField } from './discover-multi-field.mjs';
 import { discoverESQL, discoverESQLHistogram, discoverESQLPagination, esqlDiscoverFixture, prepareESQLHistogram } from './discover-esql.mjs';
 import { esqlFilter, esqlFilterSource } from './esql-rest.mjs';
 import { discoverMixedDates, mixedDateFixture, prepareMixedDates } from './discover-mixed-dates.mjs';
@@ -135,6 +137,45 @@ const cases = {
     dataset: { ...dashboardTimeFixture, index: dashboardTimeFixture.tag },
     prepare: prepareMappedUI,
     load: async () => (await import('./dashboard-time.mjs')).dashboardTime,
+  },
+  'DISC-FILTER-EDITOR-MESSAGES': {
+    isolated: true,
+    requirement: 'Visual filters apply phrase matches, value alternatives, negation, and field existence to long messages.',
+    source: {
+      sha: kibanaSource,
+      file: 'src/platform/test/functional/apps/discover/group5/_filter_editor.ts',
+      variant: 'ported',
+      note: 'Uses the upstream Add filter interaction. New long-message fixtures distinguish text phrases, one versus multiple values, and missing fields. The candidate must infer its message type.',
+    },
+    dataset: filterEditorFixture,
+    prepare: prepareUI,
+    load: async () => discoverFilterEditor,
+  },
+  'DISC-SIDEBAR-MULTI-FIELD': {
+    isolated: true,
+    requirement: 'Discover top values and +/- use the declared keyword multi-field and respect ignore_above.',
+    source: {
+      sha: kibanaSource,
+      file: 'src/platform/test/functional/apps/discover/group6/_sidebar_field_stats.ts',
+      variant: 'ported',
+      note: 'Reuses the pinned field statistics popover and adds the reported sage_env multi-field, exact filter IDs, and a long-value existence check.',
+    },
+    dataset: multiFieldFixture,
+    prepare: prepareMultiField,
+    load: async () => discoverMultiField,
+  },
+  'DISC-SIDEBAR-INFERRED-MULTI-FIELD': {
+    isolated: true,
+    requirement: 'Discover top values and +/- work on an inferred keyword multi-field with no length limit.',
+    source: {
+      sha: kibanaSource,
+      file: 'src/platform/test/functional/apps/discover/group6/_sidebar_field_stats.ts',
+      variant: 'ported',
+      note: 'Uses the same sidebar actions as the declared case, with no mapping on the candidate.',
+    },
+    dataset: inferredMultiFieldFixture,
+    prepare: prepareMultiField,
+    load: async () => discoverMultiField,
   },
   'DISC-KQL-COMPOSITION': {
     requirement: 'Classic Discover applies KQL grouping, AND precedence and field-scoped Boolean shorthand to log selection.',
@@ -479,7 +520,7 @@ const prepared = new Map();
 let browser;
 try {
   for (const caseID of chosen) {
-    const { requirement, source, load, rest, reference, isolated, profile, dataset = fixture, prepare = prepareUI } = cases[caseID];
+    const { requirement, source, load, rest, reference, isolated, profile, dataset = fixture, prepare = prepareMappedUI } = cases[caseID];
     const data = typeof dataset === 'function' ? dataset() : dataset;
     console.log(`Running ${caseID}`);
     let outcome;

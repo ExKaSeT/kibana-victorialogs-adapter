@@ -8,7 +8,7 @@ import (
 
 var bareTerm = regexp.MustCompile(`^[[:alnum:]_./@-]+$`)
 
-type TermHandler struct{}
+type TermHandler struct{ keywordSubfields []string }
 
 func (h *TermHandler) QueryType() string { return "term" }
 
@@ -16,6 +16,11 @@ func (h *TermHandler) Translate(node ASTNode) (string, error) {
 	n, ok := node.(*TermNode)
 	if !ok {
 		return "", fmt.Errorf("expected TermNode, got %T", node)
+	}
+	for _, field := range h.keywordSubfields {
+		if n.Field == field {
+			return exactValue(n.Field, n.Value), nil
+		}
 	}
 	// Keep existing token searches for bare values, including values stored
 	// inside JSON-encoded arrays. Quote composite literals as a single value.

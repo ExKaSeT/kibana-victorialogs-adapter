@@ -34,18 +34,10 @@ func (p *Proxy) createLogIndex(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (p *Proxy) logFieldTypes(index string) map[string]string {
-	if p.savedobjects == nil {
-		return nil
-	}
-	store := p.savedobjects.Store
-	mappings := map[string]json.RawMessage{index: store.IndexMeta(index).Mappings}
-	if index == "" || strings.ContainsAny(index, "*,?") || index == "_all" {
-		mappings = metadata.MatchMappings(store.IndexMappings(), index)
-	}
+func logFieldTypes(fieldsByIndex map[string]map[string]metadata.MappingField) map[string]string {
 	types := make(map[string]string)
-	for _, raw := range mappings {
-		for name, definition := range metadata.ParseMappingFields(raw) {
+	for _, fields := range fieldsByIndex {
+		for name, definition := range fields {
 			current, present := types[name]
 			switch {
 			case !present:
@@ -60,6 +52,20 @@ func (p *Proxy) logFieldTypes(index string) map[string]string {
 		}
 	}
 	return types
+}
+
+func (p *Proxy) logIndexMappings(index string) map[string]json.RawMessage {
+	if p.savedobjects == nil {
+		return nil
+	}
+	store := p.savedobjects.Store
+	if index == "" || strings.ContainsAny(index, ",*,?") || index == "_all" {
+		return metadata.MatchMappings(store.IndexMappings(), index)
+	}
+	if raw := store.IndexMeta(index).Mappings; len(raw) > 0 {
+		return map[string]json.RawMessage{index: raw}
+	}
+	return nil
 }
 
 func applyLogSortMapping(types map[string]string, page *logPage) {

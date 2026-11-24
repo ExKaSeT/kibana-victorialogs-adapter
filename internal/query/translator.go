@@ -1,5 +1,11 @@
 package query
 
+import (
+	"maps"
+
+	"example.com/kibana-victorialogs-adapter/internal/logfields"
+)
+
 // Translator wraps a Registry. Build once at startup via New() and inject into proxy.
 type Translator struct {
 	registry *Registry
@@ -10,10 +16,12 @@ func New() *Translator {
 	return newTranslator(nil, nil)
 }
 
-func newTranslator(defaultFields []string, fieldTypes map[string]string) *Translator {
+func newTranslator(defaultFields []string, declaredTypes map[string]string, keywordSubfields ...string) *Translator {
+	fieldTypes := map[string]string{logfields.Message: "text"}
+	maps.Copy(fieldTypes, declaredTypes)
 	reg := NewRegistry()
 	reg.Register(&MatchAllHandler{})
-	reg.Register(&TermHandler{})
+	reg.Register(&TermHandler{keywordSubfields: keywordSubfields})
 	reg.Register(&RangeHandler{FieldTypes: fieldTypes})
 	reg.Register(NewBoolHandler(reg))
 	reg.Register(&QueryStringHandler{fieldTypes: fieldTypes})
@@ -43,11 +51,11 @@ func (t *Translator) WithDefaultFields(fields []string) *Translator {
 }
 
 // WithLogFields scopes translation to the selected log indices.
-func (t *Translator) WithLogFields(defaultFields []string, fieldTypes map[string]string) *Translator {
-	if len(defaultFields) == 0 && len(fieldTypes) == 0 {
+func (t *Translator) WithLogFields(defaultFields []string, fieldTypes map[string]string, keywordSubfields ...string) *Translator {
+	if len(defaultFields) == 0 && len(fieldTypes) == 0 && len(keywordSubfields) == 0 {
 		return t
 	}
-	return newTranslator(defaultFields, fieldTypes)
+	return newTranslator(defaultFields, fieldTypes, keywordSubfields...)
 }
 
 // Translate converts ES Query DSL JSON bytes to a LogsQL query string.

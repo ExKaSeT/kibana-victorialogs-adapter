@@ -8,13 +8,15 @@ import (
 
 // MappingField describes a field declared on a logical log index.
 type MappingField struct {
-	Type       string                  `json:"type"`
-	Format     string                  `json:"format"`
-	Index      *bool                   `json:"index"`
-	DocValues  *bool                   `json:"doc_values"`
-	Fielddata  bool                    `json:"fielddata"`
-	Properties map[string]MappingField `json:"properties"`
-	Fields     map[string]MappingField `json:"fields"`
+	Type        string                  `json:"type"`
+	Format      string                  `json:"format,omitempty"`
+	Index       *bool                   `json:"index,omitempty"`
+	DocValues   *bool                   `json:"doc_values,omitempty"`
+	Fielddata   bool                    `json:"fielddata,omitempty"`
+	Properties  map[string]MappingField `json:"properties,omitempty"`
+	Fields      map[string]MappingField `json:"fields,omitempty"`
+	IgnoreAbove *int                    `json:"ignore_above,omitempty"`
+	SourceField string                  `json:"-"`
 }
 
 // ParseMappingFields returns declarations keyed by their full field paths.
@@ -24,18 +26,19 @@ func ParseMappingFields(raw json.RawMessage) map[string]MappingField {
 		return nil
 	}
 	result := make(map[string]MappingField)
-	flattenMappingFields(result, "", mapping.Properties)
+	flattenMappingFields(result, "", "", mapping.Properties)
 	return result
 }
 
-func flattenMappingFields(out map[string]MappingField, prefix string, fields map[string]MappingField) {
+func flattenMappingFields(out map[string]MappingField, prefix, source string, fields map[string]MappingField) {
 	for name, field := range fields {
 		key := prefix + name
+		field.SourceField = source
 		if field.Type != "" {
 			out[key] = field
 		}
-		flattenMappingFields(out, key+".", field.Properties)
-		flattenMappingFields(out, key+".", field.Fields)
+		flattenMappingFields(out, key+".", "", field.Properties)
+		flattenMappingFields(out, key+".", key, field.Fields)
 	}
 }
 

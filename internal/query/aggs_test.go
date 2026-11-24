@@ -258,6 +258,34 @@ func TestBuildAggPlan_UnsupportedKind(t *testing.T) {
 	}
 }
 
+func TestBuildAggPlan_FieldStatsSampler(t *testing.T) {
+	specs, err := ParseAggs([]byte(`{"aggs":{
+		"sample":{"sampler":{"shard_size":5000},"aggs":{
+			"sample_count":{"value_count":{"field":"sage_env.keyword"}},
+			"top_values":{"terms":{"field":"sage_env.keyword","size":10}}
+		}},
+		"unsampled":{"value_count":{"field":"sage_env.keyword"}}
+	}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries, annotated := planQueries(t, "fixture:sample", specs)
+	if len(queries) != 3 || len(annotated) != 2 {
+		t.Fatalf("queries = %+v, annotated = %+v", queries, annotated)
+	}
+	scope := annotated[0].GroupPart
+	wants := []struct{ key, logsQL string }{
+		{"|" + scope, "fixture:sample | sort by (_time desc, _stream_id, _msg, _id) limit 5000 | stats count() as count, count(sage_env.keyword) as __m0"},
+		{"sage_env.keyword|" + scope, "fixture:sample | sort by (_time desc, _stream_id, _msg, _id) limit 5000 | stats by (sage_env.keyword) count() as count"},
+		{"", "fixture:sample | stats count() as count, count(sage_env.keyword) as __m1"},
+	}
+	for i, want := range wants {
+		if got := queries[i]; got.Key() != want.key || got.LogsQL != want.logsQL {
+			t.Errorf("query %d = %+v, want key %q and query %q", i, got, want.key, want.logsQL)
+		}
+	}
+}
+
 func TestParseAggs_HistogramNumericInterval(t *testing.T) {
 	specs, err := ParseAggs([]byte(`{"aggs":{"sizes":{"histogram":{"field":"bytes","interval":100}}}}`))
 	if err != nil {

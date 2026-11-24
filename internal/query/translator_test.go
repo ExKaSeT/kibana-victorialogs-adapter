@@ -56,6 +56,8 @@ func TestTranslate(t *testing.T) {
 		{"match and", `{"query":{"match":{"msg":{"query":"foo bar","operator":"and"}}}}`, `msg:~"foo" AND msg:~"bar"`, false},
 		{"match empty is match-all", `{"query":{"match":{"msg":"  "}}}`, "*", false},
 		{"match phrase on keyword", `{"query":{"match_phrase":{"agent":"Mozilla"}}}`, `"agent":="Mozilla"`, false},
+		{"message filter matches a phrase", `{"query":{"bool":{"should":[{"match_phrase":{"_msg":"Bootstrap broker localhost:9092"}}],"minimum_should_match":1}}}`, `"_msg":i("Bootstrap broker localhost:9092")`, false},
+		{"negated message filter excludes a phrase", `{"query":{"bool":{"must_not":[{"bool":{"should":[{"match_phrase":{"_msg":"Bootstrap broker localhost:9092"}}],"minimum_should_match":1}}]}}}`, `NOT "_msg":i("Bootstrap broker localhost:9092")`, false},
 		{"match phrase literal punctuation", `{"query":{"match_phrase":{"msg":"a.b(c)"}}}`, `"msg":="a.b(c)"`, false},
 		{"match phrase prefix", `{"query":{"match_phrase_prefix":{"msg":"foo ba"}}}`, `msg:~"foo ba[^ \"]*"`, false},
 		{"match bool prefix", `{"query":{"match_bool_prefix":{"msg":"foo ba"}}}`, `msg:~"foo" AND msg:~"ba[^ \"]*"`, false},

@@ -51,8 +51,7 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 	return vlPhrase(n.Field, strings.Join(esc, "|")), nil
 }
 
-// MatchPhraseNode represents a phrase query on the keyword fields exposed by
-// the log mapping. A keyword is indexed as a single token.
+// MatchPhraseNode represents a phrase query on a text or keyword field.
 type MatchPhraseNode struct {
 	Field, Query string
 }

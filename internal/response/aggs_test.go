@@ -49,6 +49,38 @@ func TestFormatAggsMulti_Terms(t *testing.T) {
 	}
 }
 
+func TestFormatAggsMulti_FieldStatsSampler(t *testing.T) {
+	scope := "$sampler:sample"
+	field := "sage_env.keyword"
+	results := map[string][]AggRow{
+		"|" + scope: {{Count: 4, Fields: map[string]any{"__m0": "3"}}},
+		field + "|" + scope: {
+			{Count: 2, Fields: map[string]any{field: "perf-2-env"}},
+			{Count: 1, Fields: map[string]any{field: "perf-regress-2-env"}},
+			{Count: 1, Fields: map[string]any{field: ""}},
+		},
+	}
+	aggs, err := FormatAggsMulti(results, []AggSpecInfo{{
+		Name: "sample", Kind: "sampler", GroupPart: scope,
+		SubAggs: []AggSpecInfo{
+			{Name: "sample_count", Kind: "value_count", Field: field, Alias: "__m0"},
+			{Name: "top_values", Kind: "terms", Field: field, GroupPart: field, Size: 10},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample, ok := aggs["sample"].(map[string]any)
+	if !ok || sample["doc_count"] != int64(4) || sample["sample_count"].(map[string]any)["value"] != 3 {
+		t.Fatalf("unexpected sample: %+v", aggs["sample"])
+	}
+	buckets := sample["top_values"].(ESAggBuckets).Buckets
+	if len(buckets) != 2 || buckets[0].Key != "perf-2-env" || buckets[0].DocCount != 2 ||
+		buckets[1].Key != "perf-regress-2-env" || buckets[1].DocCount != 1 {
+		t.Errorf("unexpected sampled terms: %+v", buckets)
+	}
+}
+
 func TestFormatAggsMulti_TermsSizeTruncates(t *testing.T) {
 	results := map[string][]AggRow{
 		"svc": rows(t, `{"count":"9","svc":"a"}`+"\n"+`{"count":"7","svc":"b"}`+"\n"+`{"count":"5","svc":"c"}`+"\n"),

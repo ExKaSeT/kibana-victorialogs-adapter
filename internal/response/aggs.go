@@ -151,6 +151,8 @@ func formatAggNode(results map[string][]AggRow, spec AggSpecInfo, path []string,
 		return formatCondBuckets(results, spec, path, filter)
 	}
 	switch spec.Kind {
+	case "sampler":
+		return formatSamplerBucket(results, spec)
 	case "global":
 		return formatGlobalBucket(results, spec, path)
 	case "composite":
@@ -164,6 +166,19 @@ func formatAggNode(results map[string][]AggRow, spec AggSpecInfo, path []string,
 		return formatDateHistogram(results, spec, parts, disc, filter, rows)
 	}
 	return bucketize(results, spec, parts, disc, filter, rows)
+}
+
+func formatSamplerBucket(results map[string][]AggRow, spec AggSpecInfo) map[string]any {
+	var count int64
+	rows := results[discKey(nil, spec.GroupPart)]
+	if len(rows) > 0 {
+		count = rows[0].Count
+	}
+	out := map[string]any{"doc_count": count}
+	for _, child := range spec.SubAggs {
+		out[child.Name] = formatAggNode(results, child, nil, spec.GroupPart, nil)
+	}
+	return out
 }
 
 var condAggKinds = map[string]bool{

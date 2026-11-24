@@ -1,6 +1,10 @@
 package metadata
 
-import "net/http"
+import (
+	"net/http"
+
+	"example.com/kibana-victorialogs-adapter/internal/logfields"
+)
 
 func (r *Registry) mapping(w http.ResponseWriter, req *http.Request) error {
 	selector := metadataIndexSelector(req.URL.Path, "/_mapping")
@@ -10,7 +14,7 @@ func (r *Registry) mapping(w http.ResponseWriter, req *http.Request) error {
 		result[index] = map[string]any{"mappings": mapping}
 	}
 	if streams := r.unmappedStreams(selector, mappings); len(streams) > 0 {
-		properties := r.cachedProperties()
+		properties := r.inferredProperties()
 		for _, stream := range streams {
 			result[stream] = map[string]any{"mappings": map[string]any{"properties": properties}}
 		}
@@ -19,21 +23,29 @@ func (r *Registry) mapping(w http.ResponseWriter, req *http.Request) error {
 	return nil
 }
 
-// cachedProperties returns ES-typed field properties from the VL field cache,
-// or an empty map if the cache is absent, errored, or empty.
-func (r *Registry) cachedProperties() map[string]any {
+func (r *Registry) inferredProperties() map[string]MappingField {
+	properties := map[string]MappingField{esTimeField: {Type: "date"}}
 	if r.cache == nil {
-		return map[string]any{}
+		return properties
 	}
-	fields, err := r.cache.Get()
-	if err != nil || len(fields) == 0 {
-		return map[string]any{}
-	}
-	props := make(map[string]any, len(fields))
+	fields, _ := r.cache.Get()
 	for _, f := range fields {
-		props[f.Name] = map[string]any{"type": vlTypeToES(f.Type)}
+		if internalVLFields[f.Name] || f.Name == esTimeField {
+			continue
+		}
+		typ := vlTypeToES(f.Type)
+		if f.Name == logfields.Message {
+			typ = "text"
+		}
+		properties[f.Name] = MappingField{Type: typ}
 	}
-	return props
+	for name, field := range properties {
+		if _, exists := properties[name+".keyword"]; field.Type == "text" && !exists {
+			field.Fields = map[string]MappingField{"keyword": {Type: "keyword"}}
+			properties[name] = field
+		}
+	}
+	return properties
 }
 
 func vlTypeToES(vlType string) string {

@@ -8,6 +8,7 @@ Pass settings with Docker's `-e` or `--env-file` options. See the [environment e
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `GOMEMLIMIT` | Unset | Soft Go runtime memory limit. The launch examples set it to `1GiB`. |
 | `PROXY_VL_URL` | `http://localhost:9428` | VictoriaLogs endpoint |
 | `PROXY_ES_VERSION` | `8.19.25` | Elasticsearch version advertised to Kibana |
 | `PROXY_BOLT_PATH` | `./var/savedobjects.db` | Database path. The Docker image uses `/data/savedobjects.db`. |
@@ -17,6 +18,8 @@ Pass settings with Docker's `-e` or `--env-file` options. See the [environment e
 | `PROXY_FIELD_CACHE_TTL`, `PROXY_FIELD_CACHE_MAX` | `60s`, `1000` | Field discovery cache TTL and field-name limit |
 | `PROXY_STREAM_THRESHOLD` | `1000` | Minimum requested size for eligible streaming searches. `0` disables streaming. |
 | `PROXY_TENANTS` | Unset | Optional index-pattern to tenant rules |
+
+If you also set a Docker memory limit, leave headroom above `GOMEMLIMIT` for memory outside the Go runtime.
 
 When upgrading from a YAML configuration, move the settings to environment variables and unset `PROXY_CONFIG`. Transfer the VictoriaLogs URL to `PROXY_VL_URL` and the database path inside the container to `PROXY_BOLT_PATH`. Use `PROXY_TENANTS` to transfer tenant rules. A nonempty `PROXY_CONFIG` prevents startup before the database opens.
 

@@ -59,7 +59,7 @@ func esFieldToVL(field string) string {
 func (p *Proxy) fetchTopHitsDocs(r *http.Request, baseFilter string, tr query.TimeRange, th *query.AggSpec, index string) []response.ESHit {
 	size, field, dir := topHitsParams(th.Raw)
 	q := fmt.Sprintf("%s | sort by (%s %s) limit %d", baseFilter, field, dir, size)
-	vlBody, err := p.vl.Query(r.Context(), q, tr.Start, tr.End, size)
+	vlBody, err := p.queryLogs(r.Context(), q, tr.Start, tr.End, size, true)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		return nil

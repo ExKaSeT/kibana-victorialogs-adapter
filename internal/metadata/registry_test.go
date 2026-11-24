@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -77,7 +78,11 @@ func TestRegistry_FieldCaps_NilCache(t *testing.T) {
 func TestRegistry_FieldCaps_WithCache(t *testing.T) {
 	fc := cache.NewFieldCache(cache.Config{TTL: 60e9})
 	fc.SetFetchFunc(func(string) ([]cache.FieldMeta, error) {
-		return []cache.FieldMeta{{Name: "message", Type: "text"}}, nil
+		return []cache.FieldMeta{
+			{Name: "message", Type: "text"}, {Name: "_msg", Type: "keyword"},
+			{Name: "container.labels.env", Type: "text"}, {Name: "count", Type: "long"},
+			{Name: "physical", Type: "text"}, {Name: "physical.keyword", Type: "text"},
+		}, nil
 	})
 
 	r := NewRegistry(RegistryConfig{Cache: fc})
@@ -88,5 +93,40 @@ func TestRegistry_FieldCaps_WithCache(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "message") {
 		t.Errorf("expected 'message' field in response, got: %s", rec.Body.String())
+	}
+	var response struct {
+		Fields map[string]map[string]fieldCapability `json:"fields"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if got := response.Fields["_msg"]["text"]; got.Type != "text" || !got.Searchable || got.Aggregatable {
+		t.Errorf("message capabilities = %+v, want searchable non-aggregatable text", got)
+	}
+	for _, name := range []string{"message", "_msg", "container.labels.env"} {
+		if got := response.Fields[name]["text"]; !got.Searchable || got.Aggregatable {
+			t.Errorf("%s capabilities = %+v, want searchable non-aggregatable text", name, got)
+		}
+		if got := response.Fields[name+".keyword"]["keyword"]; !got.Searchable || !got.Aggregatable {
+			t.Errorf("%s.keyword capabilities = %+v, want searchable aggregatable keyword", name, got)
+		}
+	}
+	if response.Fields["count"]["long"].Type != "long" || response.Fields["count.keyword"] != nil {
+		t.Errorf("unexpected capabilities for count: %v, %v", response.Fields["count"], response.Fields["count.keyword"])
+	}
+	if response.Fields["physical.keyword"]["text"].Type != "text" {
+		t.Error("a real field must take precedence over a generated subfield")
+	}
+	rec = httptest.NewRecorder()
+	if err := r.Handler("/logs/_mapping")(rec, httptest.NewRequest(http.MethodGet, "/logs/_mapping", nil)); err != nil {
+		t.Fatal(err)
+	}
+	var mappings map[string]struct{ Mappings json.RawMessage }
+	if err := json.Unmarshal(rec.Body.Bytes(), &mappings); err != nil {
+		t.Fatal(err)
+	}
+	fields := ParseMappingFields(mappings["logs"].Mappings)
+	if got := fields["container.labels.env.keyword"]; got.Type != "keyword" || got.SourceField != "container.labels.env" || got.IgnoreAbove != nil {
+		t.Errorf("inferred keyword mapping = %+v, want unbounded keyword subfield", got)
 	}
 }

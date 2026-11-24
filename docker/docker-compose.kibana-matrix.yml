@@ -22,6 +22,7 @@ services:
     build:
       context: ..
     environment:
+      GOMEMLIMIT: "1GiB"
       PROXY_VL_URL: "http://victorialogs:9428"
       PROXY_LISTEN_ADDR: "0.0.0.0"
       PROXY_PORT: "9200"

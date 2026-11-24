@@ -166,7 +166,7 @@ export async function discover({
   }
 }
 
-function documentQueries(searches) {
+export function documentQueries(searches) {
   return searches.flatMap(({ body }) => Array.isArray(body?.batch) ? body.batch : [])
     .filter(({ options }) => options?.executionContext?.description === 'fetch documents')
     .map(({ request }) => request.params.body.query);

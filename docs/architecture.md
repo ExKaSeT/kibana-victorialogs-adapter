@@ -15,7 +15,7 @@ flowchart LR
 1. `cmd/proxy/main.go` wires the HTTP router. `internal/proxy` routes indexed searches, root saved-object operations, metadata and security probes. It also serves health, metrics, backup and OpenAPI endpoints.
 2. Kibana translates Classic KQL to Elasticsearch Query DSL. `internal/query` parses that DSL, extracts time bounds and translates it to LogsQL. `internal/tenant` resolves the index pattern and `internal/backend` sends tenant headers to VictoriaLogs. Each `_msearch` item resolves its route independently.
 3. `internal/proxy` executes search and aggregation plans, applying buffered ordering and paging when needed. `internal/response` formats Elasticsearch-shaped hits and rebuilds aggregation trees. Eligible plain searches stream hits as one JSON response.
-4. `internal/metadata` serves declared logical mappings, fallback field discovery and compatibility responses. Security probes return synthetic identity and privileges. The reverse proxy enforces user access.
+4. `internal/metadata` serves declared logical mappings, fallback field discovery and compatibility responses. Search uses the same field definitions as discovery, including virtual `.keyword` subfields. Security probes return synthetic identity and privileges. The reverse proxy enforces user access.
 
 ## State and extension points
 

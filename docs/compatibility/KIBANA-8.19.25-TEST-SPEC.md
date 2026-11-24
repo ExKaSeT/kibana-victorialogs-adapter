@@ -88,6 +88,24 @@ Classic означает режим Discover с data view и строкой KQL.
 - [Discover async scripted fields](https://github.com/elastic/kibana/blob/v8.19.25/x-pack/platform/test/functional/apps/discover/async_scripted_fields.ts#L145-L154). На исходном архиве и интервале выражение `php* OR *jpg OR *css*` даёт 13 300 документов. Требуются scripted-fields fixture, настройки языка и wildcard, подходящий профиль и браузер (группа пропускает Firefox). Если эти условия недоступны, не переносить число 13 300 на другую фикстуру.
 - [REST exists на mapped и unmapped полях](https://github.com/elastic/elasticsearch/blob/v8.19.25/rest-api-spec/src/yamlRestTest/resources/rest-api-spec/test/search/160_exists_query.yml). В кейсе `Test exists query on mapped object inner field` запрос к `object.inner1` возвращает два документа. В том же наборе есть типы boolean, IP, keyword и integer. Используй для отделения дефекта метаданных или DSL `exists` от ошибки KQL по обычному объекту.
 
+**Фильтры из панели Discover.** Сценарий `DISC-FILTER-EDITOR-MESSAGES`
+переносит действие Add filter из [Discover FTR](https://github.com/elastic/kibana/blob/v8.19.25/src/platform/test/functional/apps/discover/group5/_filter_editor.ts#L52).
+Длинные сообщения и точные ID — отдельная регрессионная фикстура. В строке KQL
+ничего не вводится. Сверяются результаты `IS`, `IS NOT`, `IS ONE OF`,
+`IS NOT ONE OF`, `EXISTS`, `DOES NOT EXIST` и соответствующие DSL-условия.
+У `IS ONE OF` и `IS NOT ONE OF` проверь варианты с одним и двумя значениями.
+На кандидате `_msg` определяется автоматически.
+
+**Top values и мультиполя.** `DISC-SIDEBAR-MULTI-FIELD` переносит открытие
+статистики поля из [Discover FTR](https://github.com/elastic/kibana/blob/v8.19.25/src/platform/test/functional/apps/discover/group6/_sidebar_field_stats.ts).
+На фикстуре `container.labels.sage_env` сравниваются доли 66,7% и 33,3%,
+точные ID после **+ / −** и поле `.keyword` в DSL обоих фильтров.
+Отдельно сравнивается `exists` на `.keyword` для значений длиной 256 и 257
+единиц UTF-16, включая значения с эмодзи.
+Вариант `DISC-SIDEBAR-INFERRED-MULTI-FIELD` не объявляет маппинг на кандидате.
+Кнопки и доли проверяются тем же способом, а `exists` на автоматически созданном
+`.keyword` возвращает все семь записей, включая длинные значения.
+
 #### Время, сортировка, страницы и агрегации
 
 | ID и область | Готовые источники Elastic 8.19.25 | Приёмка |
