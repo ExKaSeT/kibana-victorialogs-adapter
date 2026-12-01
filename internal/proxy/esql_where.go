@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -10,15 +12,17 @@ import (
 
 // translateESQLWhere parses an ES|QL WHERE condition (a bounded subset) and
 // returns its LogsQL equivalent. Supported: field OP value joined by AND/OR with
-// optional NOT; string/number/boolean literals; operators ==, !=, >, >=, <, <=.
-// Unsupported: parentheses, LIKE, IN, IS NULL, functions — these return an
-// UnsupportedFeatureError so the request fails loudly (no partial translation).
+// optional NOT; scalar literals; operators ==, !=, >, >=, <, <=, LIKE and IN.
 func translateESQLWhere(expr string) (string, error) {
+	return translateESQLWhereBound(expr, nil, nil)
+}
+
+func translateESQLWhereBound(expr string, params map[string]any, dateFields map[string]string) (string, error) {
 	toks, err := tokenizeESQL(expr)
 	if err != nil {
 		return "", err
 	}
-	ps := &esqlParser{toks: toks}
+	ps := &esqlParser{toks: toks, params: params, dateFields: dateFields}
 	out, err := ps.parseOr()
 	if err != nil {
 		return "", err
@@ -48,18 +52,25 @@ func tokenizeESQL(s string) ([]esqlTok, error) {
 	for i := 0; i < len(s); {
 		c := s[i]
 		switch {
-		case c == ' ' || c == '\t' || c == '\n':
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
 		case c == '"':
-			j := i + 1
-			for j < len(s) && s[j] != '"' {
-				j++
+			val, end, err := esqlStringToken(s, i)
+			if err != nil {
+				return nil, err
 			}
-			if j >= len(s) {
-				return nil, esqlUnsupported("where", "ES|QL WHERE has an unterminated string")
+			toks = append(toks, esqlTok{"str", val})
+			i = end
+		case c == '?':
+			start := i + 1
+			if start >= len(s) || !isNamedParamStart(s[start]) {
+				return nil, esqlUnsupported("where", "ES|QL WHERE expects a named parameter after ?")
 			}
-			toks = append(toks, esqlTok{"str", s[i+1 : j]})
-			i = j + 1
+			i = start + 1
+			for i < len(s) && (isNamedParamStart(s[i]) || s[i] >= '0' && s[i] <= '9') {
+				i++
+			}
+			toks = append(toks, esqlTok{"param", s[start:i]})
 		case c == '(':
 			toks = append(toks, esqlTok{"lp", "("})
 			i++
@@ -121,8 +132,28 @@ func tokenizeESQL(s string) ([]esqlTok, error) {
 	return toks, nil
 }
 
+func esqlStringToken(s string, start int) (string, int, error) {
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			value, err := strconv.Unquote(s[start : i+1])
+			if err != nil {
+				return "", 0, esqlUnsupported("where", "ES|QL WHERE has an invalid string literal")
+			}
+			return value, i + 1, nil
+		}
+	}
+	return "", 0, esqlUnsupported("where", "ES|QL WHERE has an unterminated string")
+}
+
+func isNamedParamStart(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
 func isIdentStart(c byte) bool {
-	return c == '_' || c == '@' || c == '.' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	return c == '@' || c == '.' || isNamedParamStart(c)
 }
 
 func isIdentPart(c byte) bool {
@@ -130,8 +161,10 @@ func isIdentPart(c byte) bool {
 }
 
 type esqlParser struct {
-	toks []esqlTok
-	pos  int
+	toks       []esqlTok
+	pos        int
+	params     map[string]any
+	dateFields map[string]string
 }
 
 func (p *esqlParser) peek() esqlTok {
@@ -196,13 +229,20 @@ func (p *esqlParser) parseComparison() (string, error) {
 		return "", esqlUnsupported("where", "ES|QL WHERE expected a field name")
 	}
 	field := p.next().val
+	dateType := p.dateFields[field]
+	if field == "@timestamp" && dateType == "" {
+		dateType = "date"
+	}
 	if p.peek().kind == "like" {
 		p.next()
-		vt := p.next()
-		if vt.kind != "str" {
-			return "", esqlUnsupported("where", "ES|QL LIKE expects a string literal")
+		vt, err := p.valueToken()
+		if err != nil {
+			return "", err
 		}
-		return fmt.Sprintf(`%s:~"%s"`, field, likeToRegex(vt.val)), nil
+		if vt.kind != "str" {
+			return "", esqlUnsupported("where", "ES|QL LIKE expects a string")
+		}
+		return field + ":~" + strconv.Quote(likeToRegex(vt.val)), nil
 	}
 	if p.peek().kind == "in" {
 		p.next()
@@ -212,7 +252,11 @@ func (p *esqlParser) parseComparison() (string, error) {
 		p.next()
 		var vals []string
 		for {
-			v, err := esqlValue(p.next())
+			tok, err := p.valueToken()
+			if err != nil {
+				return "", err
+			}
+			v, err := esqlValue(tok)
 			if err != nil {
 				return "", err
 			}
@@ -232,7 +276,14 @@ func (p *esqlParser) parseComparison() (string, error) {
 		return "", esqlUnsupported("where", "ES|QL WHERE expected an operator")
 	}
 	op := p.next().val
-	val, err := esqlValue(p.next())
+	tok, err := p.valueToken()
+	if err != nil {
+		return "", err
+	}
+	if dateType == "date" || dateType == "date_nanos" || dateType == "datetime" {
+		return esqlDateComparison(field, dateType, op, tok)
+	}
+	val, err := esqlValue(tok)
 	if err != nil {
 		return "", err
 	}
@@ -246,6 +297,29 @@ func (p *esqlParser) parseComparison() (string, error) {
 	default:
 		return "", esqlUnsupported("where", "ES|QL WHERE unsupported operator "+op)
 	}
+}
+
+func (p *esqlParser) valueToken() (esqlTok, error) {
+	tok := p.next()
+	if tok.kind != "param" {
+		return tok, nil
+	}
+	value, ok := p.params[tok.val]
+	if !ok {
+		return esqlTok{}, esqlUnsupported("where", fmt.Sprintf("ES|QL WHERE parameter %q is not defined", tok.val))
+	}
+	switch v := value.(type) {
+	case string:
+		return esqlTok{"str", v}, nil
+	case bool:
+		return esqlTok{"bool", strconv.FormatBool(v)}, nil
+	case json.Number, float64, float32, int, int64, uint64:
+		raw := fmt.Sprint(v)
+		if json.Valid([]byte(raw)) {
+			return esqlTok{"num", raw}, nil
+		}
+	}
+	return esqlTok{}, esqlUnsupported("where", fmt.Sprintf("ES|QL WHERE parameter %q must be a string, number or boolean", tok.val))
 }
 
 // likeToRegex converts an ES|QL/SQL LIKE pattern to a LogsQL regex: % → .*, _ → .,
@@ -272,7 +346,7 @@ func likeToRegex(pattern string) string {
 func esqlValue(t esqlTok) (string, error) {
 	switch t.kind {
 	case "str":
-		return "\"" + t.val + "\"", nil
+		return strconv.Quote(t.val), nil
 	case "num", "bool":
 		return t.val, nil
 	default:

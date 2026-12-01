@@ -13,10 +13,16 @@ type Translator struct {
 
 // New returns a Translator with all built-in handlers registered.
 func New() *Translator {
-	return newTranslator(nil, nil)
+	return newTranslator(nil, nil, false)
 }
 
-func newTranslator(defaultFields []string, declaredTypes map[string]string, keywordSubfields ...string) *Translator {
+// NewESQLFilter uses text matching when a filter field's mapping is unknown.
+// The field cache can be cold when ES|QL runs its first query.
+func NewESQLFilter(defaultFields []string, fieldTypes map[string]string) *Translator {
+	return newTranslator(defaultFields, fieldTypes, true)
+}
+
+func newTranslator(defaultFields []string, declaredTypes map[string]string, unknownMatchAsText bool, keywordSubfields ...string) *Translator {
 	fieldTypes := map[string]string{logfields.Message: "text"}
 	maps.Copy(fieldTypes, declaredTypes)
 	reg := NewRegistry()
@@ -30,7 +36,7 @@ func newTranslator(defaultFields []string, declaredTypes map[string]string, keyw
 	reg.Register(&PrefixHandler{})
 	reg.Register(&RegexpHandler{})
 	reg.Register(&FuzzyHandler{})
-	reg.Register(&MatchHandler{fieldTypes: fieldTypes})
+	reg.Register(&MatchHandler{fieldTypes: fieldTypes, unknownAsText: unknownMatchAsText})
 	reg.Register(multiMatchHandler{defaultFields: defaultFields})
 	reg.Register(&MatchPhraseHandler{fieldTypes: fieldTypes})
 	reg.Register(&MatchPhrasePrefixHandler{})
@@ -55,7 +61,7 @@ func (t *Translator) WithLogFields(defaultFields []string, fieldTypes map[string
 	if len(defaultFields) == 0 && len(fieldTypes) == 0 && len(keywordSubfields) == 0 {
 		return t
 	}
-	return newTranslator(defaultFields, fieldTypes, keywordSubfields...)
+	return newTranslator(defaultFields, fieldTypes, false, keywordSubfields...)
 }
 
 // Translate converts ES Query DSL JSON bytes to a LogsQL query string.

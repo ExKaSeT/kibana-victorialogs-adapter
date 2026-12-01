@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { discover, discoverSource } from './discover.mjs';
-import { defineLogMappings, prepareUI, request } from './fixture.mjs';
+import { prepareMappedUI, prepareUI, request } from './fixture.mjs';
 import { upstreamKql } from './kql-corpus.mjs';
 
 function expectedClauses(fileNumber, expression, fields) {
@@ -31,6 +31,7 @@ function expectedClauses(fileNumber, expression, fields) {
 export function classicKqlCase(fileNumber, expressions) {
   const { file, mappings, documents, cases } = upstreamKql.find(({ file }) => file.startsWith(fileNumber));
   const tag = `compat-classic-kql-${fileNumber}`;
+  const prepareFixture = fileNumber === '20' || fileNumber === '30' ? prepareMappedUI : prepareUI;
   const timestamp = (seconds) => `2026-02-0${Number(fileNumber) / 10}T00:00:${seconds}.000Z`;
   const extraFieldTypes = { ...mappings };
   if (fileNumber === '40') extraFieldTypes.another_field = 'keyword';
@@ -73,10 +74,7 @@ export function classicKqlCase(fileNumber, expressions) {
       documentIDs: queries.some(({ documentIDs }) => documentIDs),
     },
     prepare: async (backend, kibana, victorialogs, data) => {
-      if (victorialogs && (fileNumber === '20' || fileNumber === '30')) {
-        await defineLogMappings(backend, data);
-      }
-      const fieldCaps = await prepareUI(backend, kibana, victorialogs, data);
+      const fieldCaps = await prepareFixture(backend, kibana, victorialogs, data);
       await request(backend, `/${data.index}/_settings`, {
         method: 'PUT', body: { 'index.query.default_field': Object.keys(extraFieldTypes) },
       });

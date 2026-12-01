@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { addLibraryPanel } from './dashboard.mjs';
 import { saveSearch, setDiscoverSettings } from './discover-grid.mjs';
 import { discoverURL, readResults, recordSearches, waitForResults } from './discover.mjs';
-import { prepareUI, rawRequest, request, seedElasticsearch, seedVictoriaLogs, waitUntil } from './fixture.mjs';
+import { defineLogMappings, ndjson, prepareMappedUI, rawRequest, request, seedElasticsearch, waitUntil } from './fixture.mjs';
 import { setAbsoluteTimeRange } from './kibana-time.mjs';
 
 const index = 'compat-discover-esql';
@@ -15,6 +15,9 @@ export const esqlDiscoverFixture = {
   events: ['CN', 'US', 'US', 'IN', 'IN', 'IN'].map((country, i) => ({
     '@timestamp': time(i + 1), event_id: `esql-ui-${i + 1}`, fixture: tag, bytes: i + 1, 'geo.dest': country,
   })),
+};
+export const esqlHistogramDiscoverFixture = {
+  ...esqlDiscoverFixture, dataViewID: 'compat-discover-esql-histogram',
 };
 
 const subject = (page, name) => page.locator(`[data-test-subj~="${name}"]`);
@@ -180,35 +183,52 @@ const flightWindow = { from: '2018-04-10T00:00:00.000Z', to: '2018-11-15T00:00:0
 const flightEvents = ['2018-04-09', '2018-06-12', '2018-11-16'].map((date, i) => ({
   timestamp: `${date}T12:00:00.000Z`, event_id: `esql-flight-${i + 1}`, fixture: flights,
 }));
+const flightFixture = {
+  index: flights, events: flightEvents,
+  baseFieldTypes: { timestamp: 'date', event_id: 'keyword', fixture: 'keyword' },
+};
+
+async function seedCandidateFlights(backend, victorialogs, expected) {
+  const tenant = process.env.COMPAT_ESQL_FLIGHT_TENANT;
+  assert.match(tenant ?? '', /^\d+:\d+$/, 'use docker-compose.compatibility-esql.yml for the isolated flight fixture');
+  const [AccountID, ProjectID] = tenant.split(':');
+  const headers = { AccountID, ProjectID };
+  await defineLogMappings(backend, flightFixture);
+  const query = new URLSearchParams({ query: `fixture:"${flights}"` });
+  const lookup = () => rawRequest(victorialogs, `/select/logsql/query?${query}`, { headers });
+  const existing = await lookup();
+  assert.ok(existing.ok, existing.text);
+  if (!existing.text.trim()) {
+    const result = await rawRequest(victorialogs, '/insert/jsonline?_stream_fields=fixture', {
+      method: 'POST', headers: { ...headers, 'content-type': 'application/x-ndjson' },
+      body: ndjson(flightEvents.map((event) => ({ ...event, _time: event.timestamp, _msg: event.event_id }))),
+    });
+    assert.ok(result.ok, result.text);
+  }
+  await waitUntil('ES|QL flights in the VictoriaLogs flight tenant', 20_000, async () => {
+    const result = await lookup();
+    assert.ok(result.ok, result.text);
+    const rows = result.text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    assert.deepEqual(rows.map(({ event_id, timestamp }) => [event_id, timestamp]).sort(), expected);
+  });
+  return tenant;
+}
 
 export async function prepareESQLHistogram(backend, kibana, victorialogs, fixture) {
-  await prepareUI(backend, kibana, victorialogs, fixture);
+  await prepareMappedUI(backend, kibana, victorialogs, fixture);
   const expected = flightEvents.map(({ event_id, timestamp }) => [event_id, timestamp]);
+  let flightTenant;
   if (victorialogs) {
-    await seedVictoriaLogs(victorialogs, {
-      tag: flights, events: flightEvents.map((event) => ({ ...event, '@timestamp': event.timestamp })),
-    });
-    const query = new URLSearchParams({ query: `fixture:"${flights}"` });
-    await waitUntil('ES|QL flights in VictoriaLogs', 20_000, async () => {
-      const result = await rawRequest(victorialogs, `/select/logsql/query?${query}`);
-      assert.ok(result.ok, result.text);
-      const rows = result.text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
-      assert.deepEqual(rows.map(({ event_id, timestamp }) => [event_id, timestamp]).sort(), expected);
-    });
+    flightTenant = await seedCandidateFlights(backend, victorialogs, expected);
   } else {
-    await seedElasticsearch(backend, {
-      index: flights, events: flightEvents,
-      baseFieldTypes: { timestamp: 'date', event_id: 'keyword', fixture: 'keyword' },
-    });
+    await seedElasticsearch(backend, flightFixture);
     const result = await request(backend, `/${flights}/_search`, { method: 'POST', body: { size: 4 } });
     assert.deepEqual(result.hits.hits.map(({ _source }) => [_source.event_id, _source.timestamp]).sort(), expected);
   }
   const { fields } = await request(backend, `/${flights}/_field_caps?fields=timestamp,@timestamp`);
-  if (!victorialogs) {
-    assert.ok(fields.timestamp?.date?.searchable);
-    assert.equal(fields['@timestamp'], undefined);
-  }
-  return { timestamp: fields.timestamp, '@timestamp': fields['@timestamp'] };
+  assert.equal(fields.timestamp?.date?.searchable, true);
+  assert.equal(fields['@timestamp'], undefined);
+  return { ...fields, ...(flightTenant && { flightTenant }) };
 }
 
 async function checkFlightGrid(page, check, ids, histogram) {

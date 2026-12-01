@@ -56,11 +56,15 @@ func (p *Proxy) logTranslator(index string) *query.Translator {
 }
 
 func (p *Proxy) logTranslatorWithFieldTypes(index string, fieldTypes map[string]string, keywordSubfields ...string) *query.Translator {
+	return p.translator.WithLogFields(p.logDefaultFields(index), fieldTypes, keywordSubfields...)
+}
+
+func (p *Proxy) logDefaultFields(index string) []string {
 	var fields map[string][]string
 	if p.savedobjects != nil {
 		if settings := p.savedobjects.Store.IndexMeta(index).Settings; len(settings) > 0 {
 			_ = json.Unmarshal(settings, &fields)
 		}
 	}
-	return p.translator.WithLogFields(fields[defaultFieldSetting], fieldTypes, keywordSubfields...)
+	return fields[defaultFieldSetting]
 }

@@ -57,9 +57,19 @@ via `PUT /{index}` or any retained row in that tenant makes the target available
 Otherwise the item returns `index_not_found_exception` with status 404. Set
 `ignore_unavailable: true` in the NDJSON header to accept an empty result.
 
-Log searches with sorting or pagination scan the matching VictoriaLogs rows once
-and retain up to `from + size` results or collapse group representatives. A sort
-can use several scalar keys, each with its own direction. Date sorts use the
+For Discover's `@timestamp` sort in either direction with `_doc` as the second
+key, `from=0` and no collapse, VictoriaLogs selects a page plus one lookahead
+row. The adapter resolves equal timestamps using the entire millisecond for
+`date` or the entire nanosecond
+for `date_nanos` at a page boundary. On `search_after`, the adapter reads
+the cursor's timestamp group and then limits the read of the remaining rows
+in the requested direction. Exact totals and aggregations use the original
+filter and time window.
+
+Other sorted or paginated log searches, including nonzero offset and collapse, scan
+the matching VictoriaLogs rows and retain up to `from + size` results or
+collapse group representatives. A sort can use several scalar keys, each with
+its own direction. Date sorts use the
 logical index mapping and return epoch milliseconds for `date` and epoch
 nanoseconds for `date_nanos` by default. `_doc` uses a stable numeric surrogate
 derived from the hit identity. Pass a returned tuple back unchanged as
@@ -77,21 +87,25 @@ buffered search.
 ### ES|QL limitations
 
 Kibana sends Elasticsearch Query DSL for Classic Discover with KQL. ES|QL uses a
-separate API and has open compatibility failures in Discover and Dashboard.
-[ES|QL comparison results](compatibility/TEST-SPEC-STATUS.md)
+separate API with its own translator and response format.
+[ES|QL comparison results](compatibility/TEST-SPEC-STATUS.md#повтор-esql-1-декабря-2026-года)
 
-- The parser accepts `FROM`, a subset of `WHERE` (simple comparisons, `LIKE`,
-  `IN`, and Boolean operators), one sort field, arithmetic `EVAL`, `KEEP`
-  projection, and `LIMIT`. `STATS` requires explicit aliases and supports
-  `COUNT`, `AVG`, `SUM`, `MIN`, and `MAX`.
-- `FROM` accepts an index label without applying it to the VictoriaLogs query.
-  It provides no index or tenant scoping. Named parameters such as
-  `?_tstart` and `?_tend` and parenthesized Boolean groups in `WHERE` are
-  unsupported. Invalid stages return HTTP 400 `unsupported_feature`.
-- The request's Query DSL `filter` can supply a time window. If translation
-  of the remaining filter fails, the handler falls back to an unfiltered
-  LogsQL base. Do not rely on ES|QL filters for isolation.
-- `/_query/async` executes synchronously and wraps the completed result.
+- `FROM` accepts a single index or pattern. The selector supplies field
+  mappings and resolves `PROXY_TENANTS`. Selectors that resolve to the same
+  VictoriaLogs tenant share its data.
+- `WHERE` accepts simple comparisons, `LIKE`, `IN` and Boolean operators
+  without parenthesized groups. Named scalar values are supplied in `params`
+  as single-entry objects, for example `[{"_tstart":"2018-04-10T00:00:00Z"}]`.
+  The request's Query DSL `filter` applies before the pipeline. Its `match`
+  uses text matching when the field type is unknown.
+- The pipeline supports field sorting, `KEEP`, `LIMIT` and `STATS` with
+  `COUNT`, `AVG`, `SUM`, `MIN` and `MAX`. Arithmetic `EVAL` supports
+  subsequent `EVAL`, `KEEP` and `LIMIT` stages. Fixed-duration `DATE_TRUNC`
+  on a date field requires an immediately following `STATS` with that alias
+  as the sole grouping field. The default output cap is 1,000 rows. Explicit
+  `LIMIT` values are capped at 10,000.
+- `/_query/async` completes inline and returns top-level `columns` and
+  `values`. Background execution and result retrieval by ID are unsupported.
 
 ### Saved-object APIs
 

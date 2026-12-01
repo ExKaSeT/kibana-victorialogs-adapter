@@ -1,0 +1,7 @@
+services:
+  adapter:
+    environment:
+      PROXY_TENANTS: "compat-esql-flight-times=37:1"
+  checks:
+    environment:
+      COMPAT_ESQL_FLIGHT_TENANT: "37:1"

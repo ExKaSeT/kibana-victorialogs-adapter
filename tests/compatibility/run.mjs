@@ -7,7 +7,7 @@ import { breakdownFixture, classicHistogramFixture, dashboardDiscoverFixture, da
 import { dateNanosSort, dateNanosSource } from './date-nanos.mjs';
 import { discoverFilterEditor, filterEditorFixture } from './discover-filter-editor.mjs';
 import { discoverMultiField, inferredMultiFieldFixture, multiFieldFixture, prepareMultiField } from './discover-multi-field.mjs';
-import { discoverESQL, discoverESQLHistogram, discoverESQLPagination, esqlDiscoverFixture, prepareESQLHistogram } from './discover-esql.mjs';
+import { discoverESQL, discoverESQLHistogram, discoverESQLPagination, esqlDiscoverFixture, esqlHistogramDiscoverFixture, prepareESQLHistogram } from './discover-esql.mjs';
 import { esqlFilter, esqlFilterSource } from './esql-rest.mjs';
 import { discoverMixedDates, mixedDateFixture, prepareMixedDates } from './discover-mixed-dates.mjs';
 import { fieldCaps, fieldCapsSource, multiSearch, multiSearchSource } from './multi-fields.mjs';
@@ -242,6 +242,7 @@ const cases = {
       note: 'Ports count-by-geo, empty and restored time ranges, and the four malformed queries. Six synthetic rows, a dedicated index and fixed UTC dates replace the archive.',
     },
     dataset: esqlDiscoverFixture,
+    prepare: prepareMappedUI,
     load: async () => discoverESQL,
   },
   'DISC-ESQL-HISTOGRAM-TIME-PARAMS': {
@@ -253,7 +254,7 @@ const cases = {
       variant: 'ported',
       note: 'Preserves the two query shapes and the April–November 2018 window. Three synthetic flights replace sample data and distinguish events inside and outside the picker window.',
     },
-    dataset: esqlDiscoverFixture,
+    dataset: esqlHistogramDiscoverFixture,
     prepare: prepareESQLHistogram,
     load: async () => discoverESQLHistogram,
   },
@@ -267,6 +268,7 @@ const cases = {
       note: 'Preserves the Classic comparison and saved Dashboard panel flow. A six-row fixture and explicit SORT, LIMIT and KEEP make the complete row list distinguishable.',
     },
     dataset: esqlDiscoverFixture,
+    prepare: prepareMappedUI,
     load: async () => discoverESQLPagination,
   },
   'P1-DISC-GRID': {
@@ -303,6 +305,18 @@ const cases = {
     },
     dataset: gridFixture,
     load: async () => (await import('./discover-grid.mjs')).discoverLoadMore,
+  },
+  'DISC-GRID-LOAD-MORE-OLD-NEW': {
+    requirement: 'Switch Classic Discover to Old-New, page locally, then load the next server page in ascending timestamp order.',
+    source: {
+      sha: kibanaSource,
+      file: 'src/platform/test/functional/apps/discover/group3/_request_counts.ts',
+      name: 'should send 2 requests (documents + chart) when sorting',
+      variant: 'adapter-specific',
+      note: 'Uses the upstream Old-New action and the existing grid fixture. Checks the ordered IDs, cursor and Load more. The traffic override checks bounded document reads.',
+    },
+    dataset: gridFixture,
+    load: async () => (await import('./discover-grid.mjs')).discoverLoadMoreOldNew,
   },
   'CLASSIC-HISTOGRAM': {
     requirement: 'Classic Discover combines KQL, timestamp sorting and local paging after clicking a populated histogram bucket.',
@@ -463,7 +477,10 @@ async function runUI(browser, run, caseID, name, stand, ready, dataset) {
   const context = await browser.newContext({ timezoneId: 'UTC', locale: 'en-US' });
   try {
     await context.tracing.start({ screenshots: true, snapshots: true });
-    const observations = await run({ context, kibana: stand.kibana, fixture: dataset, fieldCaps });
+    const observations = await run({
+      context, kibana: stand.kibana, fixture: dataset, fieldCaps,
+      victoriaTraffic: stand.victorialogs && process.env.COMPAT_VL_TRAFFIC_URL,
+    });
     await context.tracing.stop();
     return { status: 'passed', observations };
   } catch (error) {

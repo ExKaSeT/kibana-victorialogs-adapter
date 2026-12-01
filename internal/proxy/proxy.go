@@ -129,6 +129,12 @@ func (p *Proxy) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		p.updateLogIndexSettings(w, r)
 		return
 	}
+	// ES|QL autocomplete asks for indices with explicit Elasticsearch modes.
+	// The adapter exposes no lookup or time-series indices or aliases for that list.
+	if isESQLAutocompleteMetadata(r.Method, r.URL.Path) {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
 	h := p.metadata.Handler(r.URL.Path)
 	if h == nil {
 		writeJSONError(w, http.StatusNotFound, "unknown metadata endpoint")

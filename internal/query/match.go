@@ -17,7 +17,10 @@ type MatchNode struct {
 
 func (n *MatchNode) NodeType() string { return "match" }
 
-type MatchHandler struct{ fieldTypes map[string]string }
+type MatchHandler struct {
+	fieldTypes    map[string]string
+	unknownAsText bool
+}
 
 func (h *MatchHandler) QueryType() string { return "match" }
 
@@ -30,7 +33,7 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 	if filter, handled, err := matchScalar(n.Field, typ, n.Query); handled {
 		return filter, err
 	}
-	if typ == "text" && len(strings.Fields(n.Query)) > 0 {
+	if (typ == "text" || typ == "" && h.unknownAsText) && len(strings.Fields(n.Query)) > 0 {
 		return matchText(n.Field, n.Query, n.Operator), nil
 	}
 	terms := splitTerms(n.Query)

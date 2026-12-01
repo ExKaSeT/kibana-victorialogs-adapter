@@ -1,0 +1,28 @@
+# Optional test instrumentation. Use with docker-compose.compatibility.yml.
+services:
+  vl-traffic:
+    image: ${COMPOSE_PROJECT_NAME}-checks
+    entrypoint: ["node", "/tests/vl-traffic.mjs"]
+    command: []
+    depends_on: [victorialogs]
+    networks: [candidate]
+
+  adapter:
+    environment:
+      PROXY_VL_URL: http://vl-traffic:8080/candidate
+    depends_on: [vl-traffic]
+
+  adapter-baseline:
+    image: ${COMPAT_BASELINE_IMAGE:-kvl-adapter-baseline:d1eb12a}
+    environment:
+      GOMEMLIMIT: "1GiB"
+      PROXY_VL_URL: http://vl-traffic:8080/baseline
+      PROXY_ES_VERSION: "8.19.25"
+    depends_on: [vl-traffic]
+    networks: [candidate]
+
+  checks:
+    environment:
+      COMPAT_VL_TRAFFIC_URL: http://vl-traffic:8080
+      COMPAT_BASELINE_REVISION: ${COMPAT_BASELINE_REVISION:-d1eb12a}
+      COMPAT_BASELINE_IMAGE: ${COMPAT_BASELINE_IMAGE:-kvl-adapter-baseline:d1eb12a}

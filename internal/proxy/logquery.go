@@ -44,20 +44,17 @@ const (
 func (p *Proxy) handleLogQuery(w http.ResponseWriter, r *http.Request) {
 	p.incBackendRequests(backendVL)
 
+	if strings.HasPrefix(r.URL.Path, "/_query") {
+		p.handleESQL(w, r)
+		return
+	}
+
 	// A standalone search uses the URL index. Batch entries resolve their own
 	// index after the NDJSON header has been parsed.
 	if !isMSearch(r.URL.Path) {
 		if t, ok := p.tenants.Resolve(extractIndex(r.URL.Path)); ok {
 			r = r.WithContext(tenant.NewContext(r.Context(), t))
 		}
-	}
-
-	// ES|QL (POST /_query, /_query/async): translate the FROM/LIMIT subset (plus
-	// the body's Query DSL filter for the time window) to VictoriaLogs. Richer
-	// ES|QL is rejected inside handleESQL with a typed unsupported_feature.
-	if strings.HasPrefix(r.URL.Path, "/_query") {
-		p.handleESQL(w, r)
-		return
 	}
 
 	// Async-search status/cancel requests carry no body.
@@ -221,13 +218,22 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 	// the same (filtered) logsql so buckets respect the query.
 	resp := emptySearchResponse()
 	if !noMatches {
-		resp, err = p.fetchPage(r.Context(), logsql, tr, page, index)
+		trackTotal := trackTotalHits(body)
+		selection, native := discoverTimePage(page)
+		if native {
+			resp, err = p.fetchDiscoverTimePage(r.Context(), logsql, tr, page, index, selection)
+			if err == nil && trackTotal {
+				resp.Hits.Total.Value, err = p.fetchTotalCount(r.Context(), logsql, tr)
+			}
+		} else {
+			resp, err = p.fetchPage(r.Context(), logsql, tr, page, index)
+		}
 		if err != nil {
 			p.incBackendErrors(backendVL)
 			return searchOutcome{status: http.StatusBadGateway, msg: err.Error()}
 		}
 		applyHighlights(resp.Hits.Hits, body)
-		if trackTotalHits(body) {
+		if trackTotal {
 			if !page.requiresOrdering() || page.size == 0 {
 				resp.Hits.Total = response.ESTotal{Value: p.totalCount(r.Context(), logsql, tr), Relation: "eq"}
 			}
@@ -265,13 +271,17 @@ func (p *Proxy) fetchPage(ctx context.Context, logsql string, tr query.TimeRange
 	if err != nil {
 		return nil, err
 	}
+	return logPageResponse(hits, total), nil
+}
+
+func logPageResponse(hits []response.ESHit, total int) *response.ESSearchResponse {
 	result := emptySearchResponse()
 	result.Hits.Total.Value = total
-	result.Hits.Hits = hits
 	if len(hits) > 0 {
+		result.Hits.Hits = hits
 		result.Hits.MaxScore = hits[0].Score
 	}
-	return result, nil
+	return result
 }
 
 // fetchHits runs the translated logsql capped at size rows and formats it as an
@@ -307,21 +317,25 @@ func trackTotalHits(body []byte) bool {
 // totalCount runs a VL `| stats count()` pipeline over the same query window and
 // returns the matching-log total, or 0 if the backend can't answer.
 func (p *Proxy) totalCount(ctx context.Context, logsql string, tr query.TimeRange) int {
+	n, err := p.fetchTotalCount(ctx, logsql, tr)
+	if err != nil {
+		p.incBackendErrors(backendVL)
+		return 0
+	}
+	return n
+}
+
+func (p *Proxy) fetchTotalCount(ctx context.Context, logsql string, tr query.TimeRange) (int, error) {
 	base := logsql
 	if base == "" {
 		base = "*"
 	}
 	body, err := p.queryLogs(ctx, base+" | stats count() as count", tr.Start, tr.End, 0, false)
 	if err != nil {
-		p.incBackendErrors(backendVL)
-		return 0
+		return 0, err
 	}
 	defer body.Close()
-	n, err := response.ParseTotalCount(body)
-	if err != nil {
-		return 0
-	}
-	return n
+	return response.ParseTotalCount(body)
 }
 
 func (p *Proxy) handleSearch(w http.ResponseWriter, r *http.Request, body []byte) {

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -31,6 +32,10 @@ func (e evalField) eval(row map[string]any) any {
 		return nil
 	}
 	switch v := row[e.name].(type) {
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f
+		}
 	case float64:
 		return v
 	case int:

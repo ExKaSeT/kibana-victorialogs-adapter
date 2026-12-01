@@ -358,7 +358,7 @@ func TestProxy_ESQLQueryRejectedGracefully(t *testing.T) {
 
 // TestProxy_ESQLFromLimitReturnsRows verifies the supported ES|QL subset
 // (FROM <index> | LIMIT n) returns an ES|QL {columns, values} table with one
-// row per VictoriaLogs hit and @timestamp (from _time) as a date column.
+// row per VictoriaLogs hit and @timestamp (from _time) as a datetime column.
 func TestProxy_ESQLFromLimitReturnsRows(t *testing.T) {
 	vl := &sizeVL{hits: []string{
 		`{"_time":"2026-07-31T01:00:00Z","service":"checkout","log_type":"istio"}`,
@@ -392,8 +392,8 @@ func TestProxy_ESQLFromLimitReturnsRows(t *testing.T) {
 		t.Errorf("columns missing @timestamp: %v", names)
 	}
 	for _, c := range resp.Columns {
-		if c["name"] == "@timestamp" && c["type"] != "date" {
-			t.Errorf("@timestamp type = %q, want date", c["type"])
+		if c["name"] == "@timestamp" && c["type"] != "datetime" {
+			t.Errorf("@timestamp type = %q, want datetime", c["type"])
 		}
 	}
 }
@@ -790,10 +790,12 @@ type sizeVL struct {
 	hits    []string
 	count   string
 	queries []string
+	limits  []int
 }
 
 func (m *sizeVL) Query(_ context.Context, logsql string, _, _ time.Time, limit int) (io.ReadCloser, error) {
 	m.queries = append(m.queries, logsql)
+	m.limits = append(m.limits, limit)
 	if strings.Contains(logsql, "count() as count") {
 		return io.NopCloser(strings.NewReader(`{"count":` + m.count + `}` + "\n")), nil
 	}

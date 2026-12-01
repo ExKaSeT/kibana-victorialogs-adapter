@@ -38,6 +38,7 @@ Docker Compose downloads the test images and installs the locked Playwright depe
 | `P1-DISC-GRID` | Check six rows by default, save ten rows per page, and reopen the saved search. Verify exact page contents and the sample-size footer, and observe whether local paging sends another search. |
 | `DISC-GRID-SIZE-OPTIONS` | Choose 500 rows in Discover and verify that the sampled results fit on one page and keep the sample-size footer. Check that Dashboard shows ten rows for a saved override and six for a search without an override. |
 | `DISC-GRID-LOAD-MORE` | Distinguish local paging from the upstream Load more interaction. Check the last displayed sample's cursor, the new document request, and the two appended event IDs. |
+| `DISC-GRID-LOAD-MORE-OLD-NEW` | Choose **Sort Old-New** in the timestamp column menu. Check the ascending request, exact IDs, local paging and **Load more**. The traffic override checks the page limit in VictoriaLogs. |
 | `ES-PAGINATION-EXTENDED` | Check ordinary offsets, collapse with `from`, the upstream window-limit and negative-offset errors, and both exact numeric and formatted date cursors through the empty page. |
 | `DISC-AGG-BREAKDOWN` | Choose `extension.raw`, check the four upstream legend labels in order, and filter to `png` from the legend. Compare exact results and the applied filter. |
 | `A1-AGG-*`, `A2-AGG-*`, `A2-A3-AGG-TERMS-SUBAGG`, `A3-AGG-*` | Compare REST histogram keys and counts, terms ordering and min count, child metrics, filtered average, cumulative sum, derivative and the composite cursor using the upstream fixtures and expected values documented in each case. |
@@ -104,6 +105,43 @@ docker compose -p kvl-compat-tenants -f docker/docker-compose.compatibility.yml 
 
 The override sets `PROXY_TENANTS` to `compat-tenant-a=35:1,compat-tenant-b=35:2`. The commands above start the REST backends. Replace `case TENANT-MSEARCH` with `multi-tenant` to run the entire profile. The report compares both direct searches and all three batch items, with the default tenant seeded as a control.
 
+### Discover page traffic
+
+The optional traffic Compose file records requests and identity-encoded
+response bytes between the candidate, the old adapter, and VictoriaLogs.
+Build the old adapter from its committed source into a separate image.
+
+```sh
+mkdir -p var/discover-page-baseline
+git archive --format=tar --output=var/discover-page-baseline/d1eb12a.tar d1eb12a
+tar -xf var/discover-page-baseline/d1eb12a.tar -C var/discover-page-baseline
+docker build -t kvl-adapter-baseline:d1eb12a var/discover-page-baseline
+
+traffic() {
+  docker compose -p kvl-discover-page-perf \
+    -f docker/docker-compose.compatibility.yml \
+    -f docker/docker-compose.compatibility-traffic.yml "$@"
+}
+traffic build checks
+traffic up -d adapter-baseline
+# Expected to fail on the original unbounded row read.
+traffic run -T --no-deps --rm --entrypoint node checks /tests/discover-page-perf.mjs --baseline-only
+traffic up -d --build adapter
+traffic run -T --no-deps --rm --entrypoint node checks /tests/discover-page-perf.mjs
+traffic run -T --no-deps --rm --entrypoint node checks /tests/discover-page-perf.mjs --old-new
+traffic stop adapter-baseline
+traffic up -d kibana-reference kibana-candidate
+traffic run -T --no-deps --rm checks case DISC-GRID-LOAD-MORE
+traffic run -T --no-deps --rm checks case DISC-GRID-LOAD-MORE-OLD-NEW
+traffic run -T --no-deps --rm checks case CLASSIC-HISTOGRAM
+traffic down -v
+```
+
+The standalone benchmark compares two window sizes, exact totals and
+histograms, native page sizes, and cursor traversal through equal timestamps.
+The browser case captures VictoriaLogs traffic for the first page and for
+Load more. Run one check at a time.
+
 ### Pull request checks
 
 ```bash
@@ -124,13 +162,16 @@ The command creates a fresh Compose project and checks the dashboard, its saved 
 ### ES|QL profile
 
 ```bash
-docker compose -p kvl-compat -f docker/docker-compose.compatibility.yml run -T --build --rm checks case P1-ESQL-FILTER
-docker compose -p kvl-compat -f docker/docker-compose.compatibility.yml run -T --build --rm checks case P1-DISC-ESQL
-docker compose -p kvl-compat -f docker/docker-compose.compatibility.yml run -T --build --rm checks case DISC-ESQL-PAGINATION
-docker compose -p kvl-compat -f docker/docker-compose.compatibility.yml run -T --build --rm checks case DISC-ESQL-HISTOGRAM-TIME-PARAMS
+docker compose -p kvl-esql -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-esql.yml run -T --build --rm checks case P1-ESQL-FILTER
+docker compose -p kvl-esql -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-esql.yml run -T --rm checks case P1-DISC-ESQL
+docker compose -p kvl-esql -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-esql.yml run -T --rm checks case DISC-ESQL-PAGINATION
+docker compose -p kvl-esql -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-esql.yml run -T --rm checks case DISC-ESQL-HISTOGRAM-TIME-PARAMS
+docker compose -p kvl-esql -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-esql.yml down
 ```
 
 Select these cases explicitly. The REST case preserves the upstream `SUM(value)` and adds an aliased control. The Discover case checks the count-by-country result, the histogram, the empty and restored ranges, and the four original parse errors. The pagination case checks five rows per page in Classic and compares all six ES|QL rows in both Discover and a saved dashboard panel, with no pagination buttons. The time-parameter case checks that an index with only `timestamp` has no histogram for a plain query and shows one when `?_tstart` and `?_tend` filter the custom date field.
+
+The browser cases use the same explicit mappings on both stands. The override routes the flight index to its own VictoriaLogs tenant so its custom date field can be tested independently of documents with `@timestamp`.
 
 ### Run the original Kibana Discover suite
 

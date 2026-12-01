@@ -3,6 +3,7 @@ import { addLibraryPanel, readIDs } from './dashboard.mjs';
 import { discoverURL, readResults, recordSearches, waitForResults } from './discover.mjs';
 import { waitUntil } from './fixture.mjs';
 import { describeBatchedSearch } from './kibana-search.mjs';
+import { trafficRequests } from './vl-traffic.mjs';
 
 const subject = (page, name) => page.locator(`[data-test-subj~="${name}"]`);
 const footer = 'unifiedDataTableFooter';
@@ -197,10 +198,45 @@ export async function discoverGridSizeOptions({ context, kibana, fixture }) {
   }
 }
 
-function documentRequests({ body }) {
+function documentRequests({ body }, description) {
   return (body?.batch ?? [])
-    .filter(({ options }) => options?.executionContext?.description === 'fetch more documents')
+    .filter(({ options }) => options?.executionContext?.description === description)
     .map(({ request }) => request.params.body);
+}
+
+function checkDocumentRequest(request, fixture, direction = 'desc') {
+  assert.equal(request.size, sampleSize);
+  assert.deepEqual(request.sort.flatMap((entry) => Object.entries(entry).map(([field, { order }]) => [field, order])),
+    [['@timestamp', direction], ['_doc', direction]]);
+  const bounds = request.query.bool.filter.find(({ range }) => range?.['@timestamp'])?.range['@timestamp'];
+  assert.equal(bounds?.gte, fixture.start);
+  assert.equal(bounds?.lte, fixture.end);
+}
+
+function pageTraffic(requests, firstRequest) {
+  const reads = requests.slice(firstRequest).filter(({ path }) => path === '/select/logsql/query');
+  const documents = reads.filter(({ query }) => !/\|\s*stats\b/.test(query));
+  return { requests: reads, documents, rows: documents.reduce((total, { rows }) => total + rows, 0) };
+}
+
+function isTimestampGroup({ start, end }) {
+  const duration = Date.parse(end) - Date.parse(start);
+  return duration >= 0 && duration <= 1;
+}
+
+function assertBoundedPage(label, { documents, rows }, fixture) {
+  const lookahead = sampleSize + 1;
+  assert.ok(documents.some((request) => !isTimestampGroup(request)), `${label} must reach VictoriaLogs for a native page`);
+  for (const request of documents) {
+    const { start, end, limit, query } = request;
+    assert.ok(Date.parse(start) >= Date.parse(fixture.start) && Date.parse(end) <= Date.parse(fixture.end),
+      `${label} document read must stay inside the picker window`);
+    const nativeLimit = Number(limit || query.match(/\blimit\s+(\d+)\s*$/)?.[1]);
+    if (isTimestampGroup(request)) continue;
+    assert.ok(nativeLimit > 0 && nativeLimit <= lookahead,
+      `${label} unbounded document read: ${JSON.stringify({ start, end, limit, query })}`);
+  }
+  assert.ok(rows > 0 && rows <= lookahead + 1, `${label} returned ${rows} document rows for a ${sampleSize}-row page`);
 }
 
 function recordSampleHits(page) {
@@ -227,11 +263,16 @@ function recordSampleHits(page) {
   return samples;
 }
 
-export async function discoverLoadMore({ context, kibana, fixture }) {
+export function discoverLoadMoreOldNew(options) {
+  return discoverLoadMore(options, 'asc');
+}
+
+export async function discoverLoadMore({ context, kibana, fixture, victoriaTraffic }, direction = 'desc') {
   const page = await context.newPage();
   const searches = recordSearches(page);
   const samples = recordSampleHits(page);
-  const ordered = fixture.events.map(({ event_id }) => event_id).reverse();
+  const oldestFirst = fixture.events.map(({ event_id }) => event_id);
+  const ordered = direction === 'asc' ? oldestFirst : oldestFirst.toReversed();
   const expectedMore = ordered.slice(sampleSize);
   const evidence = {
     url: discoverURL(kibana, fixture), searches, transitions: [], stage: 'initial sample',
@@ -241,11 +282,35 @@ export async function discoverLoadMore({ context, kibana, fixture }) {
   try {
     restoreSettings = await setDiscoverSettings(context, kibana, gridSettings(fixture));
     await page.setViewportSize({ width: 1200, height: 2000 });
+    let firstBackendRequest = victoriaTraffic ? (await trafficRequests(victoriaTraffic)).length : 0;
     await page.goto(evidence.url, { waitUntil: 'domcontentloaded' });
+    let firstSearch = 0;
+    let firstSample = 0;
+    if (direction === 'asc') {
+      evidence.stage = 'switch to Old-New';
+      await checkPage(page, oldestFirst.toReversed().slice(0, rowsPerPage), false, searches);
+      await waitUntil('initial descending document batch', 10_000, () => assert.ok(samples.length));
+      firstSearch = searches.length;
+      firstSample = samples.length;
+      if (victoriaTraffic) firstBackendRequest = (await trafficRequests(victoriaTraffic)).length;
+      await subject(page, 'dataGridHeaderCell-@timestamp').hover();
+      await subject(page, 'dataGridHeaderCellActionButton-@timestamp').click();
+      await page.getByRole('button', { name: 'Sort Old-New', exact: true }).click();
+      evidence.stage = 'ascending initial sample';
+    }
     await checkPage(page, ordered.slice(0, rowsPerPage), false, searches);
-    await waitUntil('initial document batch', 10_000, () => assert.ok(samples.length));
-    evidence.initialSample = samples.at(-1);
+    await waitUntil('initial document batch', 10_000, () => {
+      evidence.initialSample = samples.slice(firstSample).find((sample) => sample[0]?.id === ordered[0]);
+      assert.ok(evidence.initialSample);
+    });
     assert.deepEqual(evidence.initialSample.map(({ id }) => id), evidence.expectedSample);
+    const initialRequest = searches.slice(firstSearch).flatMap((search) => documentRequests(search, 'fetch documents'))[0];
+    assert.ok(initialRequest, 'Discover must issue an initial document search');
+    checkDocumentRequest(initialRequest, fixture, direction);
+    assert.equal(initialRequest.search_after, undefined, 'the first page must start without a cursor');
+    if (victoriaTraffic) {
+      evidence.victoriaTraffic = { firstPage: pageTraffic(await trafficRequests(victoriaTraffic), firstBackendRequest) };
+    }
 
     evidence.stage = 'local pagination';
     await goToNextPage(page, ordered.slice(rowsPerPage, sampleSize), evidence);
@@ -269,11 +334,13 @@ export async function discoverLoadMore({ context, kibana, fixture }) {
       if (await close.isVisible()) await close.click({ timeout: 5000 });
     }
     const firstRequest = searches.length;
+    const firstBackendContinuation = victoriaTraffic ? (await trafficRequests(victoriaTraffic)).length : 0;
     await loadMore.click();
     await waitUntil('Load more document request', 15_000, () => {
-      evidence.loadMoreRequests = searches.slice(firstRequest).flatMap(documentRequests);
+      evidence.loadMoreRequests = searches.slice(firstRequest).flatMap((search) => documentRequests(search, 'fetch more documents'));
       assert.ok(evidence.loadMoreRequests.length, 'expected a fresh document search after Load more');
     });
+    checkDocumentRequest(evidence.loadMoreRequests[0], fixture, direction);
     assert.ok(Array.isArray(cursor) && cursor.length > 0, 'the last sampled hit must supply a sort cursor');
     assert.deepEqual(evidence.loadMoreRequests[0].search_after, cursor, 'Load more must reuse the last sampled hit sort values');
 
@@ -283,6 +350,19 @@ export async function discoverLoadMore({ context, kibana, fixture }) {
     await checkPage(page, expectedMore, false, searches);
     evidence.actualMore = await readResults(page);
     assert.equal(await subject(page, 'pagination-button-3').isVisible(), false);
+    if (victoriaTraffic) {
+      evidence.stage = 'VictoriaLogs page limits';
+      evidence.victoriaTraffic.nextPage = pageTraffic(await trafficRequests(victoriaTraffic), firstBackendContinuation);
+      const failures = [];
+      for (const [label, traffic] of Object.entries(evidence.victoriaTraffic)) {
+        try {
+          assertBoundedPage(label, traffic, fixture);
+        } catch (error) {
+          failures.push(error.message);
+        }
+      }
+      assert.deepEqual(failures, []);
+    }
     return evidence;
   } catch (error) {
     evidence.actual = await readResults(page).catch(() => null);

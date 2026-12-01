@@ -63,7 +63,7 @@ func (c *PathClassifier) Classify(r *http.Request) RouteType {
 	if _, ok := indexWriteOp(r.Method, path); ok {
 		return RouteMetadata
 	}
-	if isIndexSettingsUpdate(r.Method, path) {
+	if isIndexSettingsUpdate(r.Method, path) || isESQLAutocompleteMetadata(r.Method, path) {
 		return RouteMetadata
 	}
 	if path == "/" || isMetadata(path) {
@@ -90,8 +90,7 @@ func isSavedObject(path string) bool {
 }
 
 func isLogQuery(path string, method string) bool {
-	// ES|QL (POST /_query, /_query/async) is a query-language endpoint; routed
-	// here so it can be rejected with a typed unsupported_feature (not a 404).
+	// ES|QL has its own translator and response format.
 	if strings.HasPrefix(path, "/_query") {
 		return true
 	}
@@ -183,6 +182,17 @@ func indexWriteOpAck(op string) map[string]any {
 // index, served by the metadata route.
 func isIndexSettingsUpdate(method, path string) bool {
 	return method == http.MethodPut && strings.HasSuffix(path, "/_settings") && strings.Count(path, "/") == 2
+}
+
+func isESQLAutocompleteMetadata(method, path string) bool {
+	if method != http.MethodGet {
+		return false
+	}
+	if path == "//_alias" {
+		return true // The Elasticsearch client sends this for an empty index list.
+	}
+	path = strings.TrimPrefix(path, "/_all")
+	return path == "/_settings/index.hidden,index.mode" || path == "/_settings/index.mode,index.hidden"
 }
 
 func isMetadata(path string) bool {
