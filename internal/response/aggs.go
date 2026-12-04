@@ -70,6 +70,7 @@ type AggSpecInfo struct {
 	FieldType         string
 	Alias             string
 	GroupPart         string
+	SampleGroupPart   string
 	Size              int
 	Percents          []float64
 	// Conds/CondLabels are the per-bucket LogsQL filter and display key for a
@@ -77,6 +78,7 @@ type AggSpecInfo struct {
 	Conds          []string
 	CondLabels     []string
 	CompositeTypes map[string]string
+	GroupFields    map[string]string
 	Raw            map[string]any
 	SubAggs        []AggSpecInfo
 }
@@ -169,6 +171,9 @@ func formatAggNode(results map[string][]AggRow, spec AggSpecInfo, path []string,
 }
 
 func formatSamplerBucket(results map[string][]AggRow, spec AggSpecInfo) map[string]any {
+	if spec.SampleGroupPart != "" {
+		return formatSharedSampler(results, spec)
+	}
 	var count int64
 	rows := results[discKey(nil, spec.GroupPart)]
 	if len(rows) > 0 {
@@ -176,6 +181,27 @@ func formatSamplerBucket(results map[string][]AggRow, spec AggSpecInfo) map[stri
 	}
 	out := map[string]any{"doc_count": count}
 	for _, child := range spec.SubAggs {
+		out[child.Name] = formatAggNode(results, child, nil, spec.GroupPart, nil)
+	}
+	return out
+}
+
+func formatSharedSampler(results map[string][]AggRow, spec AggSpecInfo) map[string]any {
+	rows := results[discKey([]string{spec.SampleGroupPart}, spec.GroupPart)]
+	var docCount int64
+	for _, row := range rows {
+		docCount += row.Count
+	}
+	out := map[string]any{"doc_count": docCount}
+	for _, child := range spec.SubAggs {
+		if child.Kind == aggKindValueCount {
+			valueCount := 0
+			for _, row := range rows {
+				valueCount += toInt(row.Fields[child.Alias])
+			}
+			out[child.Name] = map[string]any{"value": valueCount}
+			continue
+		}
 		out[child.Name] = formatAggNode(results, child, nil, spec.GroupPart, nil)
 	}
 	return out

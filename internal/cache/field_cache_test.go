@@ -2,9 +2,14 @@ package cache
 
 import (
 	"errors"
+	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -29,61 +34,22 @@ func TestParseFieldsResponse_VictoriaLogsShape(t *testing.T) {
 	}
 }
 
-func TestFieldCache_Get_returnsCachedFieldsOnHit(t *testing.T) {
-	fc := NewFieldCache(Config{TTL: 60 * time.Second, MaxEntries: 100})
-	testFields := []FieldMeta{
-		{Name: "level", Type: "keyword"},
-		{Name: "message", Type: "text"},
-	}
-	fc.SetFetchFunc(func(_ string) ([]FieldMeta, error) {
-		return testFields, nil
-	})
-
-	got, err := fc.Get()
-	if err != nil {
-		t.Fatalf("Get() error: %v", err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("expected 2 fields, got %d", len(got))
-	}
-	if got[0].Name != "level" || got[1].Name != "message" {
-		t.Errorf("unexpected fields: %v", got)
-	}
-}
-
 func TestFieldCache_Get_servesFromCacheBeforeExpiry(t *testing.T) {
-	fc := NewFieldCache(Config{TTL: 10 * time.Second, MaxEntries: 100})
-
+	fc := NewFieldCache(Config{})
 	calls := 0
-	fc.SetFetchFunc(func(_ string) ([]FieldMeta, error) {
+	fc.SetFetchFunc(func(string) ([]FieldMeta, error) {
 		calls++
-		return []FieldMeta{{Name: "field1", Type: "text"}}, nil
+		return []FieldMeta{{Name: "cached", Type: "text"}}, nil
 	})
 
-	_, _ = fc.Get()
-	_, _ = fc.Get()
-	_, _ = fc.Get()
-
-	if calls != 1 {
-		t.Errorf("expected 1 fetch call, got %d", calls)
+	fields, err := fc.Get()
+	if err != nil || len(fields) != 1 {
+		t.Fatalf("Get() = %v, %v; want one field", fields, err)
 	}
-}
-
-func TestFieldCache_Get_refreshesAfterTTLExpiry(t *testing.T) {
-	fc := NewFieldCache(Config{TTL: 50 * time.Millisecond, MaxEntries: 100})
-
-	calls := 0
-	fc.SetFetchFunc(func(_ string) ([]FieldMeta, error) {
-		calls++
-		return []FieldMeta{{Name: "field1", Type: "text"}}, nil
-	})
-
-	_, _ = fc.Get()
-	time.Sleep(80 * time.Millisecond)
-	_, _ = fc.Get()
-
-	if calls != 2 {
-		t.Errorf("expected 2 fetch calls after TTL expiry, got %d", calls)
+	fields[0].Name = "modified by caller"
+	assertField(t, fc, "cached")
+	if calls != 1 {
+		t.Errorf("field discovery calls = %d, want 1", calls)
 	}
 }
 
@@ -105,43 +71,6 @@ func TestFieldCache_Get_respectsMaxEntries(t *testing.T) {
 	}
 }
 
-func TestFieldCache_Get_returnsStaleDataOnFetchError(t *testing.T) {
-	fc := NewFieldCache(Config{TTL: 50 * time.Millisecond, MaxEntries: 100})
-
-	first := true
-	fc.SetFetchFunc(func(_ string) ([]FieldMeta, error) {
-		if first {
-			first = false
-			return []FieldMeta{{Name: "stale", Type: "text"}}, nil
-		}
-		return nil, errors.New("connection refused")
-	})
-
-	_, _ = fc.Get()
-	time.Sleep(80 * time.Millisecond)
-
-	got, err := fc.Get()
-	if err != nil {
-		t.Fatalf("expected stale data returned on fetch error, got error: %v", err)
-	}
-	if len(got) != 1 || got[0].Name != "stale" {
-		t.Errorf("expected stale field, got %v", got)
-	}
-}
-
-func TestFieldCache_Get_returnsErrorWhenNoStaleData(t *testing.T) {
-	fc := NewFieldCache(Config{TTL: 60 * time.Second, MaxEntries: 100})
-
-	fc.SetFetchFunc(func(_ string) ([]FieldMeta, error) {
-		return nil, errors.New("connection refused")
-	})
-
-	_, err := fc.Get()
-	if err == nil {
-		t.Fatal("expected error when no stale data and fetch fails")
-	}
-}
-
 func TestFieldCache_Invalidate_clearsCache(t *testing.T) {
 	fc := NewFieldCache(Config{TTL: 60 * time.Second, MaxEntries: 100})
 
@@ -160,37 +89,213 @@ func TestFieldCache_Invalidate_clearsCache(t *testing.T) {
 	}
 }
 
-func TestFieldCache_concurrentAccess(t *testing.T) {
-	fc := NewFieldCache(Config{TTL: 100 * time.Millisecond, MaxEntries: 100})
-
-	fc.SetFetchFunc(func(_ string) ([]FieldMeta, error) {
-		return []FieldMeta{{Name: "concurrent", Type: "text"}}, nil
-	})
-
-	var wg sync.WaitGroup
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			got, err := fc.Get()
-			if err != nil {
-				t.Errorf("Get() error: %v", err)
-				return
-			}
-			if len(got) != 1 {
-				t.Errorf("expected 1 field, got %d", len(got))
-			}
-		}()
-	}
-	wg.Wait()
-}
-
 func TestNewFieldCache_appliesDefaults(t *testing.T) {
 	fc := NewFieldCache(Config{})
-	if fc.ttl != 60*time.Second {
-		t.Errorf("expected default TTL 60s, got %v", fc.ttl)
+	if fc.ttl != 5*time.Minute {
+		t.Errorf("expected default TTL 5m, got %v", fc.ttl)
 	}
 	if fc.maxEntries != 1000 {
 		t.Errorf("expected default maxEntries 1000, got %d", fc.maxEntries)
 	}
+}
+
+func TestFieldCache_Get_returnsStaleFieldsDuringRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fc := NewFieldCache(Config{VLURL: "http://victorialogs", TTL: time.Minute})
+		refreshStarted := make(chan struct{})
+		releaseRefresh := make(chan struct{})
+		var calls atomic.Int32
+		fc.httpClient.Transport = fieldNamesTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/select/logsql/field_names" || req.URL.RawQuery != "query=%2A" {
+				t.Errorf("unexpected field discovery request: %s", req.URL)
+			}
+			name := "old"
+			if calls.Add(1) == 2 {
+				close(refreshStarted)
+				<-releaseRefresh
+				name = "new"
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+				`{"values":[{"value":"` + name + `"}]}`))}, nil
+		})
+		assertField(t, fc, "old")
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Errorf("field discovery calls without Get = %d, want 1", got)
+		}
+		returned := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseRefresh) })
+		defer func() {
+			release()
+			<-returned
+		}()
+		go func() {
+			defer close(returned)
+			assertField(t, fc, "old")
+		}()
+		<-refreshStarted
+		synctest.Wait()
+		select {
+		case <-returned:
+		default:
+			t.Fatal("warm Get blocked while /field_names was pending")
+		}
+		parallelGets(func() { assertField(t, fc, "old") })
+		if got := calls.Load(); got != 2 {
+			t.Errorf("field discovery calls = %d, want 2", got)
+		}
+		release()
+		synctest.Wait()
+		assertField(t, fc, "new")
+	})
+}
+
+type fieldNamesTransport func(*http.Request) (*http.Response, error)
+
+func (f fieldNamesTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func assertField(t *testing.T, fc *FieldCache, name string) {
+	t.Helper()
+	fields, err := fc.Get()
+	if err != nil || len(fields) != 1 || fields[0].Name != name {
+		t.Errorf("Get() = %v, %v; want field %q", fields, err, name)
+	}
+}
+
+func TestFieldCache_Get_sharesInitialLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fc := NewFieldCache(Config{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		fc.SetFetchFunc(func(string) ([]FieldMeta, error) {
+			calls.Add(1)
+			<-release
+			return []FieldMeta{{Name: "initial"}}, nil
+		})
+		finished := make(chan struct{})
+		go func() {
+			parallelGets(func() { assertField(t, fc, "initial") })
+			close(finished)
+		}()
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Errorf("initial field discovery calls = %d, want 1", got)
+		}
+		select {
+		case <-finished:
+			t.Error("cold Gets returned before the initial discovery finished")
+		default:
+		}
+		close(release)
+		<-finished
+	})
+}
+
+func TestFieldCache_Get_retriesAfterBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		ttl   time.Duration
+		delay time.Duration
+		value []FieldMeta
+	}{
+		{"cold", time.Minute, 10 * time.Second, nil},
+		{"empty success", 5 * time.Second, 5 * time.Second, []FieldMeta{}},
+		{"stale fields", time.Minute, 10 * time.Second, []FieldMeta{{Name: "old"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fc := NewFieldCache(Config{TTL: tc.ttl})
+				fetchErr := errors.New("connection refused")
+				calls := 0
+				fc.SetFetchFunc(func(string) ([]FieldMeta, error) {
+					calls++
+					if tc.value != nil && calls == 1 {
+						return tc.value, nil
+					}
+					return nil, fetchErr
+				})
+
+				wantCalls, wantErr := 1, fetchErr
+				if tc.value != nil {
+					wantCalls, wantErr = 2, nil
+				}
+				check := func() {
+					fields, err := fc.Get()
+					if !slices.Equal(fields, tc.value) || !errors.Is(err, wantErr) {
+						t.Errorf("Get() = %v, %v; want %v, %v", fields, err, tc.value, wantErr)
+					}
+				}
+				if tc.value != nil {
+					check()
+					check()
+					if calls != 1 {
+						t.Errorf("fresh cache fetched %d times, want 1", calls)
+					}
+					time.Sleep(tc.ttl)
+				}
+				check()
+				synctest.Wait()
+				time.Sleep(tc.delay - time.Nanosecond)
+				check()
+				synctest.Wait()
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if calls != wantCalls {
+					t.Errorf("calls before retry = %d, want %d", calls, wantCalls)
+				}
+				check()
+				synctest.Wait()
+				if calls != wantCalls+1 {
+					t.Errorf("calls after backoff = %d, want %d", calls, wantCalls+1)
+				}
+			})
+		})
+	}
+}
+
+func TestFieldCache_Invalidate_discardsInFlightRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fc := NewFieldCache(Config{TTL: time.Minute})
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		var calls atomic.Int32
+		fc.SetFetchFunc(func(string) ([]FieldMeta, error) {
+			switch calls.Add(1) {
+			case 1:
+				return []FieldMeta{{Name: "initial"}}, nil
+			case 2:
+				close(started)
+				<-release
+				return []FieldMeta{{Name: "invalidated"}}, nil
+			default:
+				return []FieldMeta{{Name: "current"}}, nil
+			}
+		})
+
+		assertField(t, fc, "initial")
+		time.Sleep(time.Minute)
+		assertField(t, fc, "initial")
+		<-started
+		fc.Invalidate()
+		assertField(t, fc, "current")
+
+		release <- struct{}{}
+		synctest.Wait()
+		assertField(t, fc, "current")
+		if got := calls.Load(); got != 3 {
+			t.Errorf("field discovery calls = %d, want 3", got)
+		}
+	})
+}
+
+func parallelGets(get func()) {
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(get)
+	}
+	wg.Wait()
 }

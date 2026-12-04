@@ -131,7 +131,7 @@ func rangeBucketKey(rm map[string]any) map[string]any {
 
 // formatGlobalBucket renders a "global" agg: one bucket spanning all documents.
 func formatGlobalBucket(results map[string][]AggRow, spec AggSpecInfo, path []string) map[string]any {
-	rows := results[discKey(path, "")]
+	rows := results[discKey(path, spec.GroupPart)]
 	row, count := firstRow(rows)
 	out := map[string]any{"doc_count": count}
 	for _, sub := range spec.SubAggs {
@@ -141,7 +141,7 @@ func formatGlobalBucket(results map[string][]AggRow, spec AggSpecInfo, path []st
 			}
 			continue
 		}
-		out[sub.Name] = formatAggNode(results, sub, path, "", nil)
+		out[sub.Name] = formatAggNode(results, sub, path, spec.GroupPart, nil)
 	}
 	return out
 }
@@ -161,7 +161,7 @@ func formatComposite(results map[string][]AggRow, spec AggSpecInfo, path []strin
 		key := map[string]any{}
 		for i, f := range fields {
 			if i < len(fields) {
-				key[compositeSourceName(spec, i)] = r.Fields[f]
+				key[compositeSourceName(spec, i)] = r.Fields[spec.backendGroupField(f)]
 			}
 		}
 		bucket := map[string]any{"key": key, "doc_count": r.Count}
@@ -236,7 +236,7 @@ func formatMultiTerms(results map[string][]AggRow, spec AggSpecInfo, path []stri
 		key := make([]any, 0, len(fields))
 		keyStr := ""
 		for i, f := range fields {
-			val := r.Fields[f]
+			val := r.Fields[spec.backendGroupField(f)]
 			key = append(key, val)
 			if i > 0 {
 				keyStr += ","
@@ -255,4 +255,11 @@ func formatMultiTerms(results map[string][]AggRow, spec AggSpecInfo, path []stri
 		out = append(out, bucket)
 	}
 	return map[string]any{"buckets": out}
+}
+
+func (s AggSpecInfo) backendGroupField(field string) string {
+	if source := s.GroupFields[field]; source != "" {
+		return source
+	}
+	return field
 }

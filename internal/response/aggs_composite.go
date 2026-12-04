@@ -32,7 +32,7 @@ func compositeSources(spec AggSpecInfo) []compositeSource {
 			missing, _ := params["missing_bucket"].(bool)
 			missingOrder, _ := params["missing_order"].(string)
 			sources = append(sources, compositeSource{
-				name: name, field: field, fieldType: spec.CompositeTypes[field],
+				name: name, field: spec.backendGroupField(field), fieldType: spec.CompositeTypes[field],
 				descending: params["order"] == "desc", missing: missing, missingOrder: missingOrder,
 			})
 		}

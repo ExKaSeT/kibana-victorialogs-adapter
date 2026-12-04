@@ -15,7 +15,8 @@ var rangeOpSymbols = map[string]string{
 }
 
 type RangeHandler struct {
-	FieldTypes map[string]string
+	FieldTypes     map[string]string
+	keywordAliases keywordAliases
 }
 
 func (h *RangeHandler) QueryType() string { return "range" }
@@ -26,7 +27,7 @@ func (h *RangeHandler) Translate(node ASTNode) (string, error) {
 		return "", fmt.Errorf("expected RangeNode, got %T", node)
 	}
 
-	field, typ := n.Field, h.FieldTypes[n.Field]
+	field, typ := h.keywordAliases.source(n.Field), h.FieldTypes[n.Field]
 	if n.Field == timestampField {
 		field, typ = "_time", "date"
 	}

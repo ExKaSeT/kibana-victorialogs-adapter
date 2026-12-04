@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"example.com/kibana-victorialogs-adapter/internal/metadata"
 	"example.com/kibana-victorialogs-adapter/internal/query"
 	"example.com/kibana-victorialogs-adapter/internal/response"
 	"example.com/kibana-victorialogs-adapter/internal/tenant"
@@ -161,7 +162,7 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 		page.sort = nil
 	}
 	fieldsByIndex := p.metadata.LogFields(index, p.logIndexMappings(index))
-	r = r.WithContext(withKeywordSubfields(r.Context(), fieldsByIndex))
+	aliases := keywordSubfields(fieldsByIndex)
 	fieldTypes := logFieldTypes(fieldsByIndex)
 	if page.requiresOrdering() {
 		applyLogSortMapping(fieldTypes, &page)
@@ -175,7 +176,7 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 	}
 	specs, _ := query.ParseAggs(stripped)
 
-	translator := p.logTranslatorWithFieldTypes(index, fieldTypes, keywordSubfieldNames(r.Context())...)
+	translator := p.logTranslator(index, fieldTypes, metadata.StreamLabels(fieldsByIndex), aliases)
 	logsql, err := translator.Translate(stripped)
 	noMatches := errors.Is(err, query.ErrMatchNone)
 	if err != nil && !noMatches {
@@ -198,13 +199,13 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 	// (VL sort by + limit). Nested/mixed top_hits falls through to BuildAggPlan,
 	// which rejects it with a typed unsupported_feature.
 	if th := topLevelTopHits(specs); th != nil {
-		return p.executeTopHits(r, logsql, tr, th, index)
+		return p.executeTopHits(r, logsql, tr, th, index, aliases)
 	}
 
 	// The agg plan is validated before any VL fetch: an unsupported agg fails
 	// the whole request — no partial results, no wasted backend roundtrip.
 	queries, annotated, err := query.BuildAggPlan(logsql, query.AggPlanOpts{
-		Tr: translator, Start: tr.Start, End: tr.End, FieldTypes: fieldTypes,
+		Tr: translator, Start: tr.Start, End: tr.End, FieldTypes: fieldTypes, KeywordAliases: aliases,
 	}, specs)
 	if err != nil {
 		cat, typ := classifyTranslationErr(err)
@@ -248,10 +249,7 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 			}
 			return searchOutcome{status: http.StatusBadGateway, msg: err.Error()}
 		}
-		p.attachNestedTopHits(r, resp.Aggs, annotated, logsql, tr, index)
-	}
-	if r.URL.Query().Get("scroll") != "" {
-		logsql = materializeKeywordSubfields(logsql, keywordSubfields(r.Context()), true)
+		p.attachNestedTopHits(r, resp.Aggs, annotated, logsql, tr, index, aliases)
 	}
 	return searchOutcome{resp: resp, logsql: logsql, tr: tr, status: http.StatusOK}
 }
@@ -260,7 +258,7 @@ func (p *Proxy) fetchPage(ctx context.Context, logsql string, tr query.TimeRange
 	if page.size == 0 || !page.requiresOrdering() {
 		return p.fetchHits(ctx, logsql, tr, page.size, index)
 	}
-	body, err := p.queryLogs(ctx, logsql, tr.Start, tr.End, 0, true)
+	body, err := p.vl.Query(ctx, logsql, tr.Start, tr.End, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +288,7 @@ func (p *Proxy) fetchHits(ctx context.Context, logsql string, tr query.TimeRange
 	if size == 0 {
 		return emptySearchResponse(), nil
 	}
-	vlBody, err := p.queryLogs(ctx, logsql, tr.Start, tr.End, size, true)
+	vlBody, err := p.vl.Query(ctx, logsql, tr.Start, tr.End, size)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +328,7 @@ func (p *Proxy) fetchTotalCount(ctx context.Context, logsql string, tr query.Tim
 	if base == "" {
 		base = "*"
 	}
-	body, err := p.queryLogs(ctx, base+" | stats count() as count", tr.Start, tr.End, 0, false)
+	body, err := p.vl.Query(ctx, base+" | stats count() as count", tr.Start, tr.End, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -392,8 +390,7 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 	}
 	index := extractIndex(r.URL.Path)
 	fieldsByIndex := p.metadata.LogFields(index, p.logIndexMappings(index))
-	r = r.WithContext(withKeywordSubfields(r.Context(), fieldsByIndex))
-	logsql, err := p.logTranslatorWithFieldTypes(index, logFieldTypes(fieldsByIndex), keywordSubfieldNames(r.Context())...).Translate(stripped)
+	logsql, err := p.logTranslator(index, logFieldTypes(fieldsByIndex), metadata.StreamLabels(fieldsByIndex), keywordSubfields(fieldsByIndex)).Translate(stripped)
 	if err != nil {
 		if errors.Is(err, query.ErrMatchNone) {
 			writeJSON(w, http.StatusOK, emptySearchResponse())
@@ -410,7 +407,7 @@ func (p *Proxy) handleStreamSearch(w http.ResponseWriter, r *http.Request, body 
 	}
 
 	page, _ := parseLogPage(r, body)
-	vlBody, err := p.queryLogs(r.Context(), logsql, tr.Start, tr.End, page.size, true)
+	vlBody, err := p.vl.Query(r.Context(), logsql, tr.Start, tr.End, page.size)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		writeJSONError(w, http.StatusBadGateway, err.Error())
@@ -490,7 +487,7 @@ func (p *Proxy) attachAggregations(r *http.Request, resp *response.ESSearchRespo
 }
 
 func (p *Proxy) fetchAggRows(r *http.Request, logsql string, tr query.TimeRange) ([]response.AggRow, bool) {
-	body, err := p.queryLogs(r.Context(), logsql, tr.Start, tr.End, 0, false)
+	body, err := p.vl.Query(r.Context(), logsql, tr.Start, tr.End, 0)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		return nil, false
@@ -507,15 +504,17 @@ func toAggInfo(specs []query.AggSpec, fieldTypes map[string]string) []response.A
 	out := make([]response.AggSpecInfo, 0, len(specs))
 	for _, s := range specs {
 		out = append(out, response.AggSpecInfo{
-			Name: s.Name, Kind: s.Kind, Field: s.Field,
+			Name: s.Name, Kind: s.Kind, Field: s.BackendField(),
 			Alias: s.Alias, GroupPart: s.GroupPart,
-			Size: s.Size, Percents: s.Percents,
+			SampleGroupPart: s.SampleGroupPart,
+			Size:            s.Size, Percents: s.Percents,
 			Conds: s.Conds, CondLabels: s.CondLabels,
 			Raw:            s.Raw,
 			SubAggs:        toAggInfo(s.SubAggs, fieldTypes),
 			FieldType:      fieldTypes[s.Field],
 			DateHistogram:  s.DateHistogram,
 			CompositeTypes: s.CompositeTypes,
+			GroupFields:    s.GroupFields,
 		})
 	}
 	return out

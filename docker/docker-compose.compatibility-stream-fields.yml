@@ -1,0 +1,5 @@
+# Optional stream labels for the disposable compatibility stack.
+services:
+  adapter:
+    environment:
+      PROXY_STREAM_FIELDS: container.labels.sage_env,app,container.name,host.name

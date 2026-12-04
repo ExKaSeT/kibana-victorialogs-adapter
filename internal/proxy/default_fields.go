@@ -51,12 +51,8 @@ func (p *Proxy) updateLogIndexSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"acknowledged": true})
 }
 
-func (p *Proxy) logTranslator(index string) *query.Translator {
-	return p.logTranslatorWithFieldTypes(index, logFieldTypes(p.metadata.LogFields(index, p.logIndexMappings(index))))
-}
-
-func (p *Proxy) logTranslatorWithFieldTypes(index string, fieldTypes map[string]string, keywordSubfields ...string) *query.Translator {
-	return p.translator.WithLogFields(p.logDefaultFields(index), fieldTypes, keywordSubfields...)
+func (p *Proxy) logTranslator(index string, fieldTypes, streamLabels, keywordAliases map[string]string) *query.Translator {
+	return p.translator.WithStreamFields(p.logDefaultFields(index), fieldTypes, streamLabels, keywordAliases)
 }
 
 func (p *Proxy) logDefaultFields(index string) []string {

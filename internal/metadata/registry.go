@@ -32,6 +32,7 @@ type Registry struct {
 	streams       []string
 	version       string
 	indexMappings func() map[string]json.RawMessage
+	streamFields  map[string]bool
 }
 
 // RegistryConfig holds configuration for creating a Registry.
@@ -41,6 +42,7 @@ type RegistryConfig struct {
 	Streams       []string
 	Version       string
 	IndexMappings func() map[string]json.RawMessage
+	StreamFields  []string
 }
 
 // NewRegistry creates a stub registry with all metadata endpoint handlers.
@@ -62,6 +64,10 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		streams:       cfg.Streams,
 		version:       cfg.Version,
 		indexMappings: cfg.IndexMappings,
+		streamFields:  make(map[string]bool, len(cfg.StreamFields)),
+	}
+	for _, field := range cfg.StreamFields {
+		r.streamFields[field] = true
 	}
 	r.registerDefaults()
 	return r

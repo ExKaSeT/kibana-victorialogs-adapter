@@ -88,7 +88,7 @@ buffered search.
 
 Kibana sends Elasticsearch Query DSL for Classic Discover with KQL. ES|QL uses a
 separate API with its own translator and response format.
-[ES|QL comparison results](compatibility/TEST-SPEC-STATUS.md#повтор-esql-1-декабря-2026-года)
+[ES|QL comparison results](compatibility/archive/TEST-SPEC-STATUS.md#повтор-esql-1-декабря-2026-года)
 
 - `FROM` accepts a single index or pattern. The selector supplies field
   mappings and resolves `PROXY_TENANTS`. Selectors that resolve to the same
@@ -135,20 +135,36 @@ fields as `text` with an aggregatable `.keyword` subfield and no `ignore_above`
 threshold. A real field with the same name takes precedence over the generated
 subfield. The VictoriaLogs field list provides names, so declare types such as
 numeric and boolean when the data view needs them. `@timestamp` is still a date.
-Field discovery uses the default VictoriaLogs tenant. Existing filters on the
-parent field use text matching. Use the `.keyword` subfield for exact matching.
+Field discovery uses the default VictoriaLogs tenant. Use the `.keyword`
+subfield for exact matching on inferred `text` fields. Configured stream
+fields use the rules in [Stream fields](#stream-fields).
 
-Declared keyword multi-fields are resolved to the parent scalar value for
-filters and field statistics. For example, `container.labels.sage_env.keyword`
-can serve Discover's **Top values** and **+ / −** while the parent remains a
-searchable `text` field. `ignore_above` applies to the keyword value in
-UTF-16 code units, without removing the parent text. Values are derived at
-query time. Store the parent field in VictoriaLogs and pass the original
-Elasticsearch `{"mappings": {"properties": ...}}` to `PUT /{index}`. The
-request replaces that logical index's declared mapping, so include the
-fields that its data view already uses. Keyword multi-fields containing
-arrays or explicit empty values and sorting on virtual subfields are outside
-this support.
+Keyword multi-fields derive their values from the parent scalar field. For
+example, `container.labels.sage_env.keyword` supports Discover's **Top values**
+and **+ / −** while the parent remains searchable as `text`. The adapter uses
+the parent in VictoriaLogs filters and aggregations when all selected index
+definitions agree on the source. It applies the keyword subfield's comparison
+rules to exact filters, wildcards, and clauses inside AND, OR, and negation.
+Existence and exact empty-string filters use the parent's empty-value marker
+when present. A physical dotted field keeps its own definition and value.
+
+For Top values, `terms`, `value_count` and other supported aggregations, the
+adapter reads the source column and returns the buckets or metrics under the
+original Kibana aggregation names. Required exact stream selectors stay in
+the initial filter. Mapping and field capabilities continue to advertise the
+keyword subfield, and hit sources contain the original stored fields.
+Sorting and collapse on virtual subfields remain outside the supported
+search options. Virtual subfield aggregation follows the existing scalar
+behavior for arrays and explicit empty values.
+
+New log mapping requests that include `ignore_above` return HTTP 400 with
+the field name. Remove the parameter before sending `PUT /{index}` or
+`PUT /{index}/_mapping`. The latter retains its compatibility behavior for
+other mapping updates. Previously stored declarations remain readable as
+written through `GET /{index}/_mapping`. Their limits are ignored during
+search, so long values are now available through `.keyword` in filters and
+aggregations, including values excluded by an old limit. When replacing a
+declaration with `PUT /{index}`, include all fields its data view uses.
 
 `PUT /{index}/_settings` accepts the flat `index.query.default_field` setting
 as a field name or list of field names. It is stored per log index. A `null`
@@ -243,7 +259,36 @@ On the comparison fixture, a single Bootstrap phrase returns one row with
 either **IS** or **IS ONE OF**. Adding the OOMKilled phrase to **IS ONE OF**
 returns two rows. The corresponding negated filters leave four and three
 rows. The same report covers positive and negative existence checks.
-[Visual filter results](compatibility/TEST-SPEC-STATUS.md)
+[Visual filter results](compatibility/archive/TEST-SPEC-STATUS.md#визуальные-фильтры-discover)
+
+### Stream fields
+
+With `PROXY_STREAM_FIELDS` set, the automatic mapping exposes each discovered
+configured field, such as `app`, as a searchable and aggregatable `keyword`.
+Discover can show **Top values** on the primary field. The automatic mapping
+also exposes `app.keyword` for existing exact filters and aggregations, with no
+`ignore_above` limit. A physical `app.keyword` has its own field definition
+and values. Explicit mappings take priority, and searches with ambiguous field
+definitions across selected indices use ordinary log filters.
+
+A required positive exact condition on either automatic name uses a selector
+such as `{app="KEK"}` for supported `term`, `match`, and `match_phrase` forms.
+**IS ONE OF** and an OR of exact values on the same field can use one selector
+such as `{app in ("KEK","API")}`. The adapter combines required selectors and
+applies remaining filters to the selected streams. For example, adding
+`_msg IS NOT "timeout"` keeps the stream restriction on `app`.
+
+Mixed OR expressions run as one ordinary log filter, with exact comparisons
+on configured keywords. Negative and existence checks, explicit empty values,
+wildcards, prefixes, regexps, fuzzy queries, fieldless queries, and clauses
+with nondefault matching semantics use regular translation. An independent
+required exact condition can still narrow a query containing those clauses.
+
+Previously saved searches that filter the primary field may return fewer
+results because the inferred type changed from phrase matching to
+case-sensitive whole-value matching. Enable this setting only when configured
+fields already match their labels in `_stream` across matching records for the
+full retention period, every source, and every tenant. [Setup](SETUP.md#stream-fields)
 
 ## Aggregation coverage
 
@@ -251,9 +296,12 @@ The planner validates aggregations before fetching hits and groups VictoriaLogs
 queries by bucket path.
 
 Discover's top-level `sampler` supports leaf field statistics, including
-`terms` and `value_count` for **Top values**. If the matching logs exceed
+`terms` and `value_count` for **Top values**. A sampler with just these two
+aggregations on the same field computes both from one VictoriaLogs query.
+`sample.doc_count` includes sampled rows without the field, while
+`value_count` counts rows with a value. If the matching logs exceed
 `shard_size`, the adapter samples the most recent events within the routed
-backend; Elasticsearch sampling uses relevance per shard.
+backend. Elasticsearch sampling uses relevance per shard.
 
 - **Bucket (group):** `terms`, `date_histogram`, `histogram`,
   `auto_date_histogram`, `multi_terms`, `composite` (+`after` cursor), `global`.

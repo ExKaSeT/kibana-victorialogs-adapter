@@ -32,8 +32,41 @@ func (p *aggPlanner) walkSampler(s AggSpec, path []string) (AggSpec, error) {
 	defer func() {
 		p.sampleKey, p.sampleSize = "", 0
 	}()
+	if count, terms, ok := p.sharedSamplerChildren(s.SubAggs); ok {
+		return p.walkSharedSampler(s, path, count, terms)
+	}
 	p.draft(path)
 	return s, p.walkSubAggs(&s, path)
+}
+
+func (p *aggPlanner) sharedSamplerChildren(children []AggSpec) (count, terms int, ok bool) {
+	if len(children) != 2 || children[0].Field != children[1].Field {
+		return 0, 0, false
+	}
+	if children[0].Kind == aggKindTerms {
+		count, terms = 1, 0
+	} else {
+		count, terms = 0, 1
+	}
+	return count, terms, children[count].Kind == aggKindValueCount && children[terms].Kind == aggKindTerms
+}
+
+func (p *aggPlanner) walkSharedSampler(s AggSpec, path []string, countIndex, termsIndex int) (AggSpec, error) {
+	terms, err := p.walk(s.SubAggs[termsIndex], path)
+	if err != nil {
+		return s, err
+	}
+	metric := s.SubAggs[countIndex]
+	metric.SourceField = terms.SourceField
+	metric.Alias = "__sample_value_count"
+	if metric.BackendField() == metric.Alias {
+		metric.Alias += "_"
+	}
+	draft := p.draft(append(path, terms.GroupPart))
+	draft.metrics = metricColumns(metric)
+	s.SampleGroupPart = terms.GroupPart
+	s.SubAggs[countIndex], s.SubAggs[termsIndex] = metric, terms
+	return s, nil
 }
 
 func isSampledFieldStatistic(s AggSpec) bool {

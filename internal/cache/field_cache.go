@@ -17,9 +17,11 @@ type FieldMeta struct {
 
 // FieldCache provides a TTL-based cache for field metadata fetched from VictoriaLogs.
 type FieldCache struct {
-	mu         sync.RWMutex
-	fields     []FieldMeta
-	expiry     time.Time
+	mu         sync.Mutex
+	fields     []FieldMeta // nil until the first successful load
+	nextFetch  time.Time
+	lastErr    error
+	inFlight   *fieldFetch
 	ttl        time.Duration
 	maxEntries int
 	vlURL      string
@@ -28,6 +30,12 @@ type FieldCache struct {
 	// fetchFunc is called on cache miss to query VictoriaLogs for fields.
 	// Defaults to defaultFetchFields; overridable for testing.
 	fetchFunc func(vlURL string) ([]FieldMeta, error)
+}
+
+type fieldFetch struct {
+	done   chan struct{}
+	fields []FieldMeta
+	err    error
 }
 
 // Config holds configuration for creating a FieldCache.
@@ -40,7 +48,7 @@ type Config struct {
 // NewFieldCache creates a new field metadata cache.
 func NewFieldCache(cfg Config) *FieldCache {
 	if cfg.TTL == 0 {
-		cfg.TTL = 60 * time.Second
+		cfg.TTL = 5 * time.Minute
 	}
 	if cfg.MaxEntries == 0 {
 		cfg.MaxEntries = 1000
@@ -55,51 +63,74 @@ func NewFieldCache(cfg Config) *FieldCache {
 	return fc
 }
 
-// Get returns cached field metadata, refreshing from VictoriaLogs on miss or expiry.
+// Get waits for the initial field list and serves cached fields during refresh.
 func (c *FieldCache) Get() ([]FieldMeta, error) {
-	c.mu.RLock()
-	if c.isFresh() {
-		result := cloneFields(c.fields)
-		c.mu.RUnlock()
-		return result, nil
-	}
-	c.mu.RUnlock()
+	for {
+		c.mu.Lock()
+		fields, lastErr := c.fields, c.lastErr
+		if time.Now().Before(c.nextFetch) {
+			c.mu.Unlock()
+			if fields != nil {
+				return cloneFields(fields), nil
+			}
+			return nil, lastErr
+		}
 
-	return c.refresh()
+		fetch := c.inFlight
+		if fetch != nil {
+			c.mu.Unlock()
+			if fields != nil {
+				return cloneFields(fields), nil
+			}
+			<-fetch.done
+		} else {
+			fetch = &fieldFetch{done: make(chan struct{})}
+			c.inFlight = fetch
+			fn := c.fetchFunc
+			c.mu.Unlock()
+			if fields != nil {
+				go c.refresh(fetch, fn)
+				return cloneFields(fields), nil
+			}
+			c.refresh(fetch, fn)
+			<-fetch.done
+		}
+
+		if fetch.fields != nil {
+			return cloneFields(fetch.fields), nil
+		}
+		if fetch.err != nil {
+			return nil, fetch.err
+		}
+		// Invalidation discarded this fetch. Use the current cache state.
+	}
 }
 
-// refresh fetches fields from VictoriaLogs and updates the cache.
-func (c *FieldCache) refresh() ([]FieldMeta, error) {
+func (c *FieldCache) refresh(fetch *fieldFetch, fn func(string) ([]FieldMeta, error)) {
+	fields, err := fn(c.vlURL)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	// Double-check after acquiring write lock.
-	if c.isFresh() {
-		return cloneFields(c.fields), nil
+	if c.inFlight != fetch {
+		return
 	}
+	defer close(fetch.done)
+	c.inFlight = nil
 
-	fields, err := c.fetchFunc(c.vlURL)
 	if err != nil {
-		// Return stale data if available rather than failing.
-		if len(c.fields) > 0 {
-			return cloneFields(c.fields), nil
-		}
-		return nil, fmt.Errorf("fetch fields from VictoriaLogs: %w", err)
+		fetch.err = fmt.Errorf("fetch fields from VictoriaLogs: %w", err)
+		c.lastErr = fetch.err
+		c.nextFetch = time.Now().Add(min(10*time.Second, c.ttl))
+		return
 	}
 
 	if len(fields) > c.maxEntries {
 		fields = fields[:c.maxEntries]
 	}
-
-	c.fields = fields
-	c.expiry = time.Now().Add(c.ttl)
-
-	return cloneFields(fields), nil
-}
-
-// isFresh reports whether the cache contains unexpired fields. Caller must hold the lock.
-func (c *FieldCache) isFresh() bool {
-	return len(c.fields) > 0 && time.Now().Before(c.expiry)
+	fetch.fields = cloneFields(fields)
+	c.fields = fetch.fields
+	c.lastErr = nil
+	c.nextFetch = time.Now().Add(c.ttl)
 }
 
 // cloneFields returns a defensive copy so callers cannot mutate cached state.
@@ -111,6 +142,8 @@ func cloneFields(fields []FieldMeta) []FieldMeta {
 
 // SetFetchFunc overrides the field fetching function. For testing use only.
 func (c *FieldCache) SetFetchFunc(fn func(vlURL string) ([]FieldMeta, error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.fetchFunc = fn
 }
 
@@ -119,7 +152,12 @@ func (c *FieldCache) Invalidate() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fields = nil
-	c.expiry = time.Time{}
+	c.nextFetch = time.Time{}
+	c.lastErr = nil
+	if c.inFlight != nil {
+		close(c.inFlight.done)
+		c.inFlight = nil
+	}
 }
 
 func defaultFetchFields(client *http.Client) func(string) ([]FieldMeta, error) {

@@ -9,7 +9,7 @@ type RegexpNode struct {
 
 func (n *RegexpNode) NodeType() string { return "regexp" }
 
-type RegexpHandler struct{}
+type RegexpHandler struct{ keywordAliases keywordAliases }
 
 func (h *RegexpHandler) QueryType() string { return "regexp" }
 
@@ -18,5 +18,5 @@ func (h *RegexpHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("regexp handler: wrong node type")
 	}
-	return fmt.Sprintf(`%s:~"%s"`, n.Field, n.Pattern), nil
+	return fmt.Sprintf(`%s:~"%s"`, h.keywordAliases.source(n.Field), n.Pattern), nil
 }

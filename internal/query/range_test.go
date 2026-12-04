@@ -9,7 +9,7 @@ import (
 func TestTypedRange(t *testing.T) {
 	tr := New().WithLogFields(nil, map[string]string{
 		"label": "keyword", "stamp": "date_nanos", "count": "long",
-	})
+	}, nil)
 	cases := []struct {
 		name, body, want string
 	}{
@@ -28,7 +28,7 @@ func TestTypedRange(t *testing.T) {
 }
 
 func TestTypedRangeRejectsInvalidBounds(t *testing.T) {
-	tr := New().WithLogFields(nil, map[string]string{"count": "integer", "stamp": "date"})
+	tr := New().WithLogFields(nil, map[string]string{"count": "integer", "stamp": "date"}, nil)
 	for _, tc := range []struct{ body, typ, reason string }{
 		{`{"query":{"range":{"count":{"lt":"foo"}}}}`, "number_format_exception", `For input string: "foo"`},
 		{`{"query":{"range":{"stamp":{"gte":"now/not-a-unit"}}}}`, "parse_exception", "failed to parse date field [now/not-a-unit]"},

@@ -99,7 +99,7 @@ func parseTerm(data json.RawMessage) (ASTNode, error) {
 	}
 
 	for field, value := range fields {
-		return &TermNode{Field: field, Value: formatValue(value)}, nil
+		return &TermNode{Field: field, Value: formatValue(value), streamExact: len(fields) == 1 && exactStreamOptions(value, "value")}, nil
 	}
 
 	return nil, fmt.Errorf("empty term query")
@@ -300,7 +300,7 @@ func parseMatch(data json.RawMessage) (ASTNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &MatchNode{Field: field, Query: text, Operator: op}, nil
+	return &MatchNode{Field: field, Query: text, Operator: op, streamExact: exactStreamMatch(data, field)}, nil
 }
 
 func parseMatchPhrase(data json.RawMessage) (ASTNode, error) {
@@ -308,7 +308,7 @@ func parseMatchPhrase(data json.RawMessage) (ASTNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &MatchPhraseNode{Field: field, Query: text}, nil
+	return &MatchPhraseNode{Field: field, Query: text, streamExact: exactStreamMatch(data, field)}, nil
 }
 
 func parseMatchPhrasePrefix(data json.RawMessage) (ASTNode, error) {

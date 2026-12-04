@@ -202,7 +202,9 @@ export async function defineLogMappings(adapter, { index, baseFieldTypes = field
   });
 }
 
-export async function seedVictoriaLogs(victorialogs, { tag, events, documentIDs = false, preserveEmptyStrings = false }) {
+export async function seedVictoriaLogs(victorialogs, {
+  tag, events, streamFields = ['fixture'], documentIDs = false, preserveEmptyStrings = false,
+}) {
   const query = new URLSearchParams({ query: `fixture:"${tag}"` });
   const result = await fetch(victorialogs + '/select/logsql/query?' + query, { signal: AbortSignal.timeout(10_000) });
   const body = await result.text();
@@ -222,7 +224,8 @@ export async function seedVictoriaLogs(victorialogs, { tag, events, documentIDs 
       ...(emptyFields.length && { _kvl_empty_fields: emptyFields }),
     };
   });
-  const response = await fetch(victorialogs + '/insert/jsonline?_stream_fields=fixture', {
+  const fields = new URLSearchParams({ _stream_fields: streamFields.join(',') });
+  const response = await fetch(victorialogs + '/insert/jsonline?' + fields, {
     method: 'POST',
     body: ndjson(payload),
     headers: { 'content-type': 'application/x-ndjson' },

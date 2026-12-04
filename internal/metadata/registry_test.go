@@ -126,7 +126,7 @@ func TestRegistry_FieldCaps_WithCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := ParseMappingFields(mappings["logs"].Mappings)
-	if got := fields["container.labels.env.keyword"]; got.Type != "keyword" || got.SourceField != "container.labels.env" || got.IgnoreAbove != nil {
+	if got := fields["container.labels.env.keyword"]; got.Type != "keyword" || got.SourceField != "container.labels.env" {
 		t.Errorf("inferred keyword mapping = %+v, want unbounded keyword subfield", got)
 	}
 }

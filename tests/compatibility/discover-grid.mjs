@@ -267,15 +267,17 @@ export function discoverLoadMoreOldNew(options) {
   return discoverLoadMore(options, 'asc');
 }
 
-export async function discoverLoadMore({ context, kibana, fixture, victoriaTraffic }, direction = 'desc') {
+export async function discoverLoadMore({
+  context, kibana, fixture, victoriaTraffic, discoverOptions, recordAggregations = false,
+}, direction = 'desc') {
   const page = await context.newPage();
-  const searches = recordSearches(page);
+  const searches = recordSearches(page, { recordAggregations });
   const samples = recordSampleHits(page);
   const oldestFirst = fixture.events.map(({ event_id }) => event_id);
   const ordered = direction === 'asc' ? oldestFirst : oldestFirst.toReversed();
   const expectedMore = ordered.slice(sampleSize);
   const evidence = {
-    url: discoverURL(kibana, fixture), searches, transitions: [], stage: 'initial sample',
+    url: discoverURL(kibana, fixture, discoverOptions), searches, transitions: [], stage: 'initial sample',
     expectedSample: ordered.slice(0, sampleSize), expectedMore,
   };
   let restoreSettings;

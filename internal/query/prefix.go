@@ -2,7 +2,7 @@ package query
 
 import "fmt"
 
-type PrefixHandler struct{}
+type PrefixHandler struct{ keywordAliases keywordAliases }
 
 func (h *PrefixHandler) QueryType() string { return "prefix" }
 
@@ -11,5 +11,5 @@ func (h *PrefixHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("expected PrefixNode, got %T", node)
 	}
-	return n.Field + ":" + n.Prefix + "*", nil
+	return h.keywordAliases.source(n.Field) + ":" + n.Prefix + "*", nil
 }

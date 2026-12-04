@@ -40,25 +40,28 @@ var metricKinds = map[string]bool{
 // Translator for nested filter clauses (conditional buckets) and the request
 // time window (date_range bounds, auto_date_histogram interval selection).
 type AggPlanOpts struct {
-	Tr         *Translator
-	Start, End time.Time
-	FieldTypes map[string]string
+	Tr             *Translator
+	Start, End     time.Time
+	FieldTypes     map[string]string
+	KeywordAliases map[string]string
 }
 
 // AggSpec is a parsed aggregation request.
 type AggSpec struct {
-	Name     string
-	Kind     string
-	Field    string
-	Interval string    // date_histogram/histogram bucket step
-	Size     int       // terms (default 10)
-	Percents []float64 // percentiles only
+	Name        string
+	Kind        string
+	Field       string
+	SourceField string
+	Interval    string    // date_histogram/histogram bucket step
+	Size        int       // terms (default 10)
+	Percents    []float64 // percentiles only
 	// Alias and GroupPart are assigned by BuildAggPlan: the VL result-column
-	// prefix for metric kinds, and the stats group-by token for bucket kinds.
-	Alias         string
-	GroupPart     string
-	SubAggs       []AggSpec
-	DateHistogram *DateHistogram
+	// prefix for metric kinds, and the logical bucket-path token for bucket kinds.
+	Alias           string
+	GroupPart       string
+	SampleGroupPart string // terms group carrying both sampler counts
+	SubAggs         []AggSpec
+	DateHistogram   *DateHistogram
 	// Raw is the kind's raw params (filter clauses, ranges, composite sources),
 	// captured at parse time for the planner and formatter.
 	Raw map[string]any
@@ -67,6 +70,15 @@ type AggSpec struct {
 	Conds          []string
 	CondLabels     []string
 	CompositeTypes map[string]string
+	GroupFields    map[string]string
+}
+
+// BackendField is the VictoriaLogs column for the requested field.
+func (s AggSpec) BackendField() string {
+	if s.SourceField != "" {
+		return s.SourceField
+	}
+	return s.Field
 }
 
 // AggQuery is one VL stats pipeline of an aggregation plan, keyed by its
@@ -230,7 +242,7 @@ func parseAggSpec(name, kind string, params map[string]any) AggSpec {
 // as extra columns), merged when paths coincide. It returns the queries plus
 // the specs annotated with the aliases/group tokens the formatter needs.
 func BuildAggPlan(base string, opts AggPlanOpts, specs []AggSpec) ([]AggQuery, []AggSpec, error) {
-	p := &aggPlanner{base: base, opts: opts, drafts: map[string]*aggDraft{}}
+	p := &aggPlanner{base: base, opts: opts, drafts: map[string]*aggDraft{}, groupColumns: map[string][]string{}}
 	out := make([]AggSpec, len(specs))
 	for i := range specs {
 		walk := p.walk
@@ -245,20 +257,22 @@ func BuildAggPlan(base string, opts AggPlanOpts, specs []AggSpec) ([]AggQuery, [
 	}
 	queries := make([]AggQuery, 0, len(p.order))
 	for _, key := range p.order {
-		queries = append(queries, p.drafts[key].build(base))
+		queries = append(queries, p.drafts[key].build(base, p.groupColumns))
 	}
 	return queries, out, nil
 }
 
 type aggPlanner struct {
-	base       string
-	opts       AggPlanOpts
-	condChain  []string
-	sampleKey  string
-	sampleSize int
-	drafts     map[string]*aggDraft
-	order      []string
-	metricN    int
+	base         string
+	opts         AggPlanOpts
+	condChain    []string
+	sampleKey    string
+	globalScope  string
+	sampleSize   int
+	drafts       map[string]*aggDraft
+	groupColumns map[string][]string
+	order        []string
+	metricN      int
 }
 
 type aggDraft struct {
@@ -275,6 +289,7 @@ type aggDraft struct {
 }
 
 func (p *aggPlanner) walk(s AggSpec, path []string) (AggSpec, error) {
+	s.SourceField = p.opts.KeywordAliases[s.Field]
 	if metricKinds[s.Kind] {
 		p.annotateMetric(&s, path)
 		return s, nil
@@ -303,7 +318,7 @@ func (p *aggPlanner) walk(s AggSpec, path []string) (AggSpec, error) {
 	if s.Kind == aggKindDateHistogram {
 		token, err = p.dateHistogramGroup(&s)
 	} else {
-		token, err = groupToken(s)
+		token, err = p.groupToken(s)
 	}
 	if err != nil {
 		return s, err
@@ -311,7 +326,7 @@ func (p *aggPlanner) walk(s AggSpec, path []string) (AggSpec, error) {
 	s.GroupPart = token
 	nodePath := append(append([]string{}, path...), token)
 	d := p.draft(nodePath)
-	d.extraFilter = strings.Join(p.condChain, " AND ")
+	d.extraFilter = joinAggFilters(p.condChain...)
 	if s.Kind == aggKindTerms && termsIncludeZeroCounts(s) {
 		p.planTermsUniverse(token)
 	}
@@ -340,6 +355,9 @@ func (p *aggPlanner) annotateMetric(s *AggSpec, path []string) {
 // every descendant of a conditional bucket keeps its own result set.
 func (p *aggPlanner) draft(parts []string) *aggDraft {
 	disc := strings.Join(p.condChain, " AND ")
+	if p.globalScope != "" {
+		disc = joinKey([]string{p.globalScope}, disc)
+	}
 	if p.sampleKey != "" {
 		disc = p.sampleKey
 	}
@@ -347,7 +365,7 @@ func (p *aggPlanner) draft(parts []string) *aggDraft {
 	if d, ok := p.drafts[key]; ok {
 		return d
 	}
-	d := &aggDraft{parts: parts, disc: disc, sampleSize: p.sampleSize}
+	d := &aggDraft{parts: parts, disc: disc, sampleSize: p.sampleSize, ignoreBase: p.globalScope != ""}
 	p.drafts[key] = d
 	p.order = append(p.order, key)
 	return d
@@ -361,15 +379,14 @@ func joinKey(parts []string, disc string) string {
 	return k
 }
 
-func (d *aggDraft) build(base string) AggQuery {
+func (d *aggDraft) build(base string, columns map[string][]string) AggQuery {
 	filter := base
 	extra := d.extraFilter
 	if d.ignoreBase {
 		filter = "*"
-		extra = ""
 	}
 	if extra != "" {
-		filter = fmt.Sprintf("(%s) AND (%s)", filter, extra)
+		filter = ConjoinFilters(filter, extra)
 	}
 	var sb strings.Builder
 	sb.WriteString(filter)
@@ -378,7 +395,7 @@ func (d *aggDraft) build(base string) AggQuery {
 	}
 	sb.WriteString(" | stats ")
 	if len(d.parts) > 0 {
-		fmt.Fprintf(&sb, "by (%s) ", strings.Join(d.parts, ", "))
+		fmt.Fprintf(&sb, "by (%s) ", strings.Join(backendGroupColumns(d.parts, columns), ", "))
 	}
 	sb.WriteString(strings.Join(append([]string{"count() as count"}, d.metrics...), ", "))
 	if d.sortLimit > 0 && len(d.metrics) == 0 {
@@ -412,15 +429,15 @@ func (p *aggPlanner) planTermsUniverse(group string) {
 	p.order = append(p.order, key)
 }
 
-func groupToken(s AggSpec) (string, error) {
+func (p *aggPlanner) groupToken(s AggSpec) (string, error) {
 	switch s.Kind {
 	case aggKindTerms:
-		return s.Field, nil
+		return p.groupPart(s.Field, s.BackendField()), nil
 	case aggKindHistogram:
 		if s.Interval == "" {
 			return "", fmt.Errorf("histogram agg %q requires an interval", s.Name)
 		}
-		return s.Field + ":" + s.Interval, nil
+		return p.groupPart(s.Field+":"+s.Interval, s.BackendField()+":"+s.Interval), nil
 	default:
 		return "", unsupportedAggKind(s.Kind)
 	}
@@ -429,38 +446,39 @@ func groupToken(s AggSpec) (string, error) {
 // metricColumns renders "expr as alias" stats columns for a metric spec.
 // Percentiles fan out to one quantile column per percent (alias_p<i>).
 func metricColumns(s AggSpec) []string {
+	field := s.BackendField()
 	switch s.Kind {
 	case aggKindPercentiles:
 		cols := make([]string, 0, len(s.Percents))
 		for i, pc := range s.Percents {
-			cols = append(cols, fmt.Sprintf("quantile(%s, %s) as %s_p%d", trimFloat(pc/100), s.Field, s.Alias, i))
+			cols = append(cols, fmt.Sprintf("quantile(%s, %s) as %s_p%d", trimFloat(pc/100), field, s.Alias, i))
 		}
 		return cols
 	case aggKindCardinality:
-		return []string{fmt.Sprintf("count_uniq(%s) as %s", s.Field, s.Alias)}
+		return []string{fmt.Sprintf("count_uniq(%s) as %s", field, s.Alias)}
 	case aggKindValueCount:
-		return []string{fmt.Sprintf("count(%s) as %s", s.Field, s.Alias)}
+		return []string{fmt.Sprintf("count(%s) as %s", field, s.Alias)}
 	case aggKindStats:
 		return []string{
 			fmt.Sprintf("count() as %s_c", s.Alias),
-			fmt.Sprintf("min(%s) as %s_min", s.Field, s.Alias),
-			fmt.Sprintf("max(%s) as %s_max", s.Field, s.Alias),
-			fmt.Sprintf("sum(%s) as %s_sum", s.Field, s.Alias),
-			fmt.Sprintf("avg(%s) as %s_avg", s.Field, s.Alias),
+			fmt.Sprintf("min(%s) as %s_min", field, s.Alias),
+			fmt.Sprintf("max(%s) as %s_max", field, s.Alias),
+			fmt.Sprintf("sum(%s) as %s_sum", field, s.Alias),
+			fmt.Sprintf("avg(%s) as %s_avg", field, s.Alias),
 		}
 	case aggKindExtendedStats:
 		// stddev is the only VL-native spread measure; variance and the
 		// std_deviation bounds are derived in the formatter from count/avg/stddev.
 		return []string{
 			fmt.Sprintf("count() as %s_c", s.Alias),
-			fmt.Sprintf("min(%s) as %s_min", s.Field, s.Alias),
-			fmt.Sprintf("max(%s) as %s_max", s.Field, s.Alias),
-			fmt.Sprintf("sum(%s) as %s_sum", s.Field, s.Alias),
-			fmt.Sprintf("avg(%s) as %s_avg", s.Field, s.Alias),
-			fmt.Sprintf("stddev(%s) as %s_stddev", s.Field, s.Alias),
+			fmt.Sprintf("min(%s) as %s_min", field, s.Alias),
+			fmt.Sprintf("max(%s) as %s_max", field, s.Alias),
+			fmt.Sprintf("sum(%s) as %s_sum", field, s.Alias),
+			fmt.Sprintf("avg(%s) as %s_avg", field, s.Alias),
+			fmt.Sprintf("stddev(%s) as %s_stddev", field, s.Alias),
 		}
 	default: // avg, sum, min, max map 1:1 onto LogsQL stats functions
-		return []string{fmt.Sprintf("%s(%s) as %s", s.Kind, s.Field, s.Alias)}
+		return []string{fmt.Sprintf("%s(%s) as %s", s.Kind, field, s.Alias)}
 	}
 }
 

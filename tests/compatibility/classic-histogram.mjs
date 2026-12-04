@@ -20,7 +20,7 @@ function minuteBuckets(searches) {
     ?.buckets.map(({ key, doc_count }) => ({ time: new Date(key).toISOString(), count: doc_count }));
 }
 
-async function readBuckets(searches, firstRequest, expected) {
+export async function readBuckets(searches, firstRequest, expected) {
   return waitUntil('Discover histogram buckets', 15_000, async () => {
     const buckets = minuteBuckets(searches.slice(firstRequest));
     assert.deepEqual(buckets?.filter(({ count }) => count > 0), expected);

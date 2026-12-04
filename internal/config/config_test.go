@@ -8,6 +8,7 @@ import (
 
 func TestLoad_Defaults(t *testing.T) {
 	t.Setenv("PROXY_VL_URL", "")
+	t.Setenv("PROXY_FIELD_CACHE_TTL", "")
 	cfg := mustLoad(t)
 	if cfg.Listen.Port != 9200 {
 		t.Errorf("default port = %d, want 9200", cfg.Listen.Port)
@@ -15,11 +16,18 @@ func TestLoad_Defaults(t *testing.T) {
 	if cfg.Backends.VictoriaLogs.URL != defaultVLURL {
 		t.Errorf("default VL URL = %q", cfg.Backends.VictoriaLogs.URL)
 	}
-	if cfg.FieldCache.TTL != 60*time.Second {
-		t.Errorf("default TTL = %v, want 60s", cfg.FieldCache.TTL)
+	if cfg.FieldCache.TTL != 5*time.Minute {
+		t.Errorf("default TTL = %v, want 5m", cfg.FieldCache.TTL)
 	}
 	if cfg.SavedObjects.BoltPath != defaultBoltPath {
 		t.Errorf("default bolt_path = %q", cfg.SavedObjects.BoltPath)
+	}
+}
+
+func TestFieldCacheTTLFromEnv(t *testing.T) {
+	t.Setenv("PROXY_FIELD_CACHE_TTL", "7s")
+	if got := mustLoad(t).FieldCache.TTL; got != 7*time.Second {
+		t.Errorf("env field cache TTL = %v, want 7s", got)
 	}
 }
 

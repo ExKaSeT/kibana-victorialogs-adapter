@@ -8,7 +8,10 @@ import (
 
 var bareTerm = regexp.MustCompile(`^[[:alnum:]_./@-]+$`)
 
-type TermHandler struct{ keywordSubfields []string }
+type TermHandler struct {
+	keywordAliases keywordAliases
+	streamLabels   map[string]string
+}
 
 func (h *TermHandler) QueryType() string { return "term" }
 
@@ -17,10 +20,8 @@ func (h *TermHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("expected TermNode, got %T", node)
 	}
-	for _, field := range h.keywordSubfields {
-		if n.Field == field {
-			return exactValue(n.Field, n.Value), nil
-		}
+	if h.streamLabels[n.Field] != "" || h.keywordAliases[n.Field] != "" {
+		return exactValue(h.keywordAliases.source(n.Field), n.Value), nil
 	}
 	// Keep existing token searches for bare values, including values stored
 	// inside JSON-encoded arrays. Quote composite literals as a single value.
@@ -35,4 +36,13 @@ func exactValue(field, value string) string {
 		return emptyValue(field)
 	}
 	return strconv.Quote(field) + ":=" + strconv.Quote(value)
+}
+
+type keywordAliases map[string]string
+
+func (aliases keywordAliases) source(field string) string {
+	if source := aliases[field]; source != "" {
+		return source
+	}
+	return field
 }

@@ -41,7 +41,7 @@ func (p *aggPlanner) dateHistogramGroup(s *AggSpec) (string, error) {
 }
 
 func parseDateHistogram(spec AggSpec) (*DateHistogram, error) {
-	settings := &DateHistogram{Field: spec.Field}
+	settings := &DateHistogram{Field: spec.BackendField()}
 	if spec.Field == "" || spec.Field == "@timestamp" {
 		settings.Field = "_time"
 	}

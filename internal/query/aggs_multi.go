@@ -53,11 +53,16 @@ func (p *aggPlanner) walkMulti(s AggSpec, path []string) (AggSpec, error) {
 // comma-joined fields, sorted by count like terms.
 func (p *aggPlanner) walkMultiTerms(s AggSpec, path []string) (AggSpec, error) {
 	fields := multiTermsFields(s)
-	token := strings.Join(fields, ", ")
+	columns := make([]string, len(fields))
+	for i, field := range fields {
+		columns[i] = keywordAliases(p.opts.KeywordAliases).source(field)
+	}
+	token := p.groupPart(strings.Join(fields, ", "), columns...)
+	s.GroupFields = p.opts.KeywordAliases
 	s.GroupPart = token
 	nodePath := append(path, token)
 	d := p.draft(nodePath)
-	d.extraFilter = strings.Join(p.condChain, " AND ")
+	d.extraFilter = joinAggFilters(p.condChain...)
 	if len(nodePath) == 1 && s.Size > 0 {
 		d.sortLimit = s.Size
 		d.sortDir = "desc"
@@ -84,17 +89,21 @@ func (p *aggPlanner) walkComposite(s AggSpec, path []string) (AggSpec, error) {
 		return s, unsupportedAggKind(s.Kind)
 	}
 	fields := make([]string, len(sources))
+	columns := make([]string, len(sources))
+	s.GroupFields = p.opts.KeywordAliases
 	s.CompositeTypes = make(map[string]string, len(sources))
 	for i, src := range sources {
 		fields[i] = src.field
+		columns[i] = keywordAliases(p.opts.KeywordAliases).source(src.field)
 		s.CompositeTypes[src.field] = p.opts.FieldTypes[src.field]
 		if len(s.SubAggs) == 0 {
 			// Quoted fields keep this raw grouping separate from a multi_terms
 			// or a composite with child metrics over the same fields.
 			fields[i] = strconv.Quote(src.field)
+			columns[i] = strconv.Quote(columns[i])
 		}
 	}
-	token := strings.Join(fields, ", ")
+	token := p.groupPart(strings.Join(fields, ", "), columns...)
 	s.GroupPart = token
 	nodePath := append(append([]string{}, path...), token)
 	d := p.draft(nodePath)
@@ -102,22 +111,25 @@ func (p *aggPlanner) walkComposite(s AggSpec, path []string) (AggSpec, error) {
 		// A raw tuple groups documents with identical values. The formatter
 		// expands each tuple into unique array combinations and applies the
 		// cursor to the resulting keys, which differ from the raw values.
-		d.extraFilter = strings.Join(p.condChain, " AND ")
+		d.extraFilter = joinAggFilters(p.condChain...)
 		return s, nil
 	}
+	for i := range sources {
+		sources[i].field = columns[i]
+	}
 	if after := compositeAfterFilter(sources, compositeAfterValues(s)); after != "" {
-		if chain := strings.Join(p.condChain, " AND "); chain != "" {
-			d.extraFilter = chain + " AND " + after
+		if chain := joinAggFilters(p.condChain...); chain != "" {
+			d.extraFilter = joinAggFilters(chain, after)
 		} else {
 			d.extraFilter = after
 		}
 	} else {
-		d.extraFilter = strings.Join(p.condChain, " AND ")
+		d.extraFilter = joinAggFilters(p.condChain...)
 	}
 	if s.Size > 0 {
 		d.sortLimit = s.Size
 	}
-	d.sortBy = token
+	d.sortBy = strings.Join(backendGroupColumns([]string{token}, p.groupColumns), ", ")
 	return s, p.walkSubAggs(&s, nodePath)
 }
 
@@ -185,7 +197,7 @@ func (p *aggPlanner) walkAutoDateHistogram(s AggSpec, path []string) (AggSpec, e
 	s.GroupPart = "_time:" + interval
 	nodePath := append(path, s.GroupPart)
 	d := p.draft(nodePath)
-	d.extraFilter = strings.Join(p.condChain, " AND ")
+	d.extraFilter = joinAggFilters(p.condChain...)
 	return s, p.walkSubAggs(&s, nodePath)
 }
 
@@ -236,8 +248,34 @@ func vlInterval(d time.Duration) string {
 // walkGlobal plans a "global" agg: it aggregates over every document, ignoring
 // the query and any ancestor conditions. Sub-aggs inherit that scope.
 func (p *aggPlanner) walkGlobal(s AggSpec, path []string) (AggSpec, error) {
-	d := p.draft(path)
-	d.ignoreBase = true
-	d.extraFilter = ""
-	return s, p.walkSubAggs(&s, path)
+	previousScope, previousChain := p.globalScope, p.condChain
+	p.globalScope, p.condChain = "$global", nil
+	s.GroupPart = p.draft(path).disc
+	err := p.walkSubAggs(&s, path)
+	p.globalScope, p.condChain = previousScope, previousChain
+	return s, err
+}
+
+// Separate the Kibana bucket path from the VictoriaLogs group columns.
+func (p *aggPlanner) groupPart(part string, columns ...string) string {
+	p.groupColumns[part] = columns
+	return part
+}
+
+func backendGroupColumns(parts []string, groupColumns map[string][]string) []string {
+	var columns []string
+	seen := make(map[string]bool)
+	for _, part := range parts {
+		group := groupColumns[part]
+		if len(group) == 0 {
+			group = []string{part}
+		}
+		for _, field := range group {
+			if name := strings.Trim(field, "\""); !seen[name] {
+				seen[name] = true
+				columns = append(columns, field)
+			}
+		}
+	}
+	return columns
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
+import { waitUntil } from './fixture.mjs';
 import { discoverURL, documentQueries, readResults, recordSearches, waitForResults } from './discover.mjs';
 
 const bootstrap = 'Bootstrap broker localhost:9092';
@@ -49,35 +50,45 @@ const subject = (scope, name) => scope.locator(`[data-test-subj~="${name}"]`);
 const resultOptions = { requireCompletedSearch: true, timeout: 12_000 };
 
 async function chooseOption(page, editor, name, label) {
-  await subject(subject(editor, name), 'comboBoxSearchInput').fill(label);
+  const input = subject(subject(editor, name), 'comboBoxSearchInput');
+  await input.fill(label);
+  if (await input.getAttribute('aria-expanded') === 'false') await input.press('ArrowDown');
   await page.locator(`.euiFilterSelectItem[title="${label}"]`).click();
 }
 
-async function addFilter(page, { operator, field, values }) {
+export async function addFilter(page, { operator, field, values }, beforeSave) {
   await subject(page, 'addFilter').click();
   const editor = subject(page, 'addFilterPopover');
   await chooseOption(page, editor, 'filterFieldSuggestionList', field);
   await chooseOption(page, editor, 'filterOperatorList', operator);
   if (values !== undefined) {
-    const input = subject(editor, 'filterParams').locator('input');
+    const params = subject(editor, 'filterParams');
+    const input = params.locator('input');
     if (Array.isArray(values)) {
       for (const value of values) {
+        const selected = subject(params, 'euiComboBoxPill').getByText(value, { exact: true });
         await input.fill(value);
-        await input.press('Enter');
+        await waitUntil('select filter value ' + value, 8_000, async () => {
+          if (await selected.isVisible()) return;
+          if (await input.inputValue() !== value) await input.fill(value);
+          await input.press('Enter');
+          await selected.waitFor({ state: 'visible', timeout: 500 });
+        });
       }
     } else {
       await input.fill(values);
     }
   }
+  await beforeSave?.();
   await subject(editor, 'saveFilter').click();
   await editor.waitFor({ state: 'hidden' });
 }
 
-async function clearFilters(page, searches) {
+export async function clearFilters(page, searches, ids = allIDs) {
   const firstRequest = searches.length;
   await subject(page, 'showQueryBarMenu').click();
   await subject(page, 'filter-sets-removeAllFilters').click();
-  await waitForResults(page, { ids: allIDs, total: allIDs.length }, 'reset filters', searches, firstRequest, resultOptions);
+  await waitForResults(page, { ids, total: ids.length }, 'reset filters', searches, firstRequest, resultOptions);
 }
 
 function assertFilterDSL({ operator, field, values, dsl }) {

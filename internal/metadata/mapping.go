@@ -37,11 +37,16 @@ func (r *Registry) inferredProperties() map[string]MappingField {
 		if f.Name == logfields.Message {
 			typ = "text"
 		}
-		properties[f.Name] = MappingField{Type: typ}
+		field := MappingField{Type: typ}
+		if r.streamFields[f.Name] {
+			field.Type = "keyword"
+			field.StreamField = f.Name
+		}
+		properties[f.Name] = field
 	}
 	for name, field := range properties {
-		if _, exists := properties[name+".keyword"]; field.Type == "text" && !exists {
-			field.Fields = map[string]MappingField{"keyword": {Type: "keyword"}}
+		if _, exists := properties[name+".keyword"]; !exists && (field.Type == "text" || field.StreamField != "") {
+			field.Fields = map[string]MappingField{"keyword": {Type: "keyword", StreamField: field.StreamField}}
 			properties[name] = field
 		}
 	}

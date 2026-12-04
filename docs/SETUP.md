@@ -15,8 +15,9 @@ Pass settings with Docker's `-e` or `--env-file` options. See the [environment e
 | `PROXY_LISTEN_ADDR`, `PROXY_PORT` | `0.0.0.0`, `9200` | Listener address and port |
 | `PROXY_LOG_LEVEL`, `PROXY_LOG_FORMAT` | `info`, `json` | `debug`/`info`/`warn`/`error` and `json` or `text` |
 | `PROXY_SCROLL_TTL` | `1m` | Scroll context TTL |
-| `PROXY_FIELD_CACHE_TTL`, `PROXY_FIELD_CACHE_MAX` | `60s`, `1000` | Field discovery cache TTL and field-name limit |
+| `PROXY_FIELD_CACHE_TTL`, `PROXY_FIELD_CACHE_MAX` | `5m`, `1000` | Field discovery cache TTL and field-name limit |
 | `PROXY_STREAM_THRESHOLD` | `1000` | Minimum requested size for eligible streaming searches. `0` disables streaming. |
+| `PROXY_STREAM_FIELDS` | Unset | Comma-separated field names already stored as VictoriaLogs stream labels. Enables keyword discovery and exact stream filters. |
 | `PROXY_TENANTS` | Unset | Optional index-pattern to tenant rules |
 
 If you also set a Docker memory limit, leave headroom above `GOMEMLIMIT` for memory outside the Go runtime.
@@ -28,6 +29,33 @@ Configure any required request limits at the reverse proxy and remove `PROXY_RAT
 If VictoriaLogs and Kibana are containers on a shared user-defined Docker network, join the adapter to that network with `--network`. Use the VictoriaLogs container's DNS name in `PROXY_VL_URL` and the adapter's DNS name in Kibana's `elasticsearch.hosts`.
 
 For several logical tenants on that VictoriaLogs endpoint, set `PROXY_TENANTS` to a comma-separated list such as `team-a-*=1:10,team-b-*=2:20`. The first matching pattern sets `AccountID` and `ProjectID`. Unmatched requests use the default tenant. Tenant rules route data requests. Restrict which indices and routes callers may use at the reverse proxy. See [Security](../SECURITY.md).
+
+The first request that needs field metadata waits for discovery across the full
+VictoriaLogs retention period. After the TTL expires, the next request starts a
+background refresh and continues with the last successful field list. New fields
+become available after the refresh completes. Refresh failures keep the last
+successful list and defer the next attempt for the shorter of 10 seconds and the TTL.
+
+### Stream fields
+
+Enable stream-field matching when the configured fields already appear with the same values in `_stream` for every matching record across the full retention period, all sources, and all tenants served by the adapter. The adapter reads the list at startup. It trims surrounding whitespace, deduplicates entries, and accepts dotted names. Empty entries, patterns, and reserved names fail startup.
+
+```dotenv
+PROXY_STREAM_FIELDS=container.labels.sage_env,app,container.name,host.name
+```
+
+For example, use the same list in the `query` section of your Vector Elasticsearch sink when ingesting into VictoriaLogs. [Vector sink configuration](https://docs.victoriametrics.com/victorialogs/data-ingestion/vector/#elasticsearch)
+
+```yaml
+query:
+  _stream_fields: container.labels.sage_env,app,container.name,host.name
+```
+
+Before enabling the setting, check old time windows as well as current logs for each source and tenant. Compare IDs and counts from an exact log-field filter such as `app:="KEK"` and the matching selector `{app="KEK"}` in VictoriaLogs. The `stream_field_names` endpoint lists labels that occur in the selected results. It cannot verify coverage for all matching records. [VictoriaLogs query API](https://docs.victoriametrics.com/victorialogs/querying/#querying-stream-field-names)
+
+In a tenant-routed deployment, automatic mapping uses the adapter’s default VictoriaLogs field cache. A field present only in a routed tenant follows ordinary translation when the cache has not discovered its name.
+
+After restarting the adapter, refresh the Data View field list so Kibana sees the automatic `keyword` mapping. To disable the setting, remove the variable, restart the adapter, and refresh the field list again. [Search behavior](API.md#stream-fields)
 
 ## Persistent storage
 

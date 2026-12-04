@@ -9,7 +9,7 @@ type FuzzyNode struct {
 
 func (n *FuzzyNode) NodeType() string { return "fuzzy" }
 
-type FuzzyHandler struct{}
+type FuzzyHandler struct{ keywordAliases keywordAliases }
 
 func (h *FuzzyHandler) QueryType() string { return "fuzzy" }
 
@@ -19,5 +19,5 @@ func (h *FuzzyHandler) Translate(node ASTNode) (string, error) {
 		return "", fmt.Errorf("fuzzy handler: wrong node type")
 	}
 	// LogsQL has no native fuzzy; approximate with regex contains.
-	return fmt.Sprintf(`%s:~"%s"`, n.Field, n.Value), nil
+	return fmt.Sprintf(`%s:~"%s"`, h.keywordAliases.source(n.Field), n.Value), nil
 }

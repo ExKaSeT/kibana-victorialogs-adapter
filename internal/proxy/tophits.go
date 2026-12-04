@@ -56,10 +56,13 @@ func esFieldToVL(field string) string {
 }
 
 // fetchTopHitsDocs fetches the top-N docs (sorted) matching baseFilter from VL.
-func (p *Proxy) fetchTopHitsDocs(r *http.Request, baseFilter string, tr query.TimeRange, th *query.AggSpec, index string) []response.ESHit {
+func (p *Proxy) fetchTopHitsDocs(r *http.Request, baseFilter string, tr query.TimeRange, th *query.AggSpec, index string, aliases map[string]string) []response.ESHit {
 	size, field, dir := topHitsParams(th.Raw)
+	if source := aliases[field]; source != "" {
+		field = strconv.Quote(source)
+	}
 	q := fmt.Sprintf("%s | sort by (%s %s) limit %d", baseFilter, field, dir, size)
-	vlBody, err := p.queryLogs(r.Context(), q, tr.Start, tr.End, size, true)
+	vlBody, err := p.vl.Query(r.Context(), q, tr.Start, tr.End, size)
 	if err != nil {
 		p.incBackendErrors(backendVL)
 		return nil
@@ -75,8 +78,8 @@ func (p *Proxy) fetchTopHitsDocs(r *http.Request, baseFilter string, tr query.Ti
 // executeTopHits runs a top-level top_hits aggregation: fetches the top N docs
 // (sorted) from VictoriaLogs and returns them under aggregations.<name>.hits,
 // matching the ES top_hits result shape.
-func (p *Proxy) executeTopHits(r *http.Request, logsql string, tr query.TimeRange, th *query.AggSpec, index string) searchOutcome {
-	docs := p.fetchTopHitsDocs(r, logsql, tr, th, index)
+func (p *Proxy) executeTopHits(r *http.Request, logsql string, tr query.TimeRange, th *query.AggSpec, index string, aliases map[string]string) searchOutcome {
+	docs := p.fetchTopHitsDocs(r, logsql, tr, th, index, aliases)
 	resp := emptySearchResponse()
 	resp.Aggs = response.ESAggregations{th.Name: map[string]any{
 		"hits": response.ESHits{
@@ -91,7 +94,7 @@ func (p *Proxy) executeTopHits(r *http.Request, logsql string, tr query.TimeRang
 // attachNestedTopHits fills a top_hits sub-aggregation nested under top-level
 // terms buckets: for each bucket key, fetch the top-N matching docs and attach
 // them under aggregations.<bucket>.buckets[].<top_hits>.hits.
-func (p *Proxy) attachNestedTopHits(r *http.Request, aggs response.ESAggregations, specs []query.AggSpec, base string, tr query.TimeRange, index string) {
+func (p *Proxy) attachNestedTopHits(r *http.Request, aggs response.ESAggregations, specs []query.AggSpec, base string, tr query.TimeRange, index string, aliases map[string]string) {
 	for si := range specs {
 		spec := specs[si]
 		// top_hits per bucket is supported under terms (point filter) and
@@ -120,8 +123,8 @@ func (p *Proxy) attachNestedTopHits(r *http.Request, aggs response.ESAggregation
 			if !ok {
 				continue
 			}
-			filter := fmt.Sprintf("(%s) AND (%s)", base, bf)
-			docs := p.fetchTopHitsDocs(r, filter, tr, th, index)
+			filter := query.ConjoinFilters(base, bf)
+			docs := p.fetchTopHitsDocs(r, filter, tr, th, index, aliases)
 			if b.Aggs == nil {
 				b.Aggs = response.ESAggregations{}
 			}
@@ -153,6 +156,9 @@ func vlQuote(s string) string {
 func bucketTopHitsFilter(spec query.AggSpec, b response.ESAggBucket) (string, bool) {
 	switch spec.Kind {
 	case "terms":
+		if spec.SourceField != "" {
+			return fmt.Sprintf("%q:=%q", spec.SourceField, fmt.Sprint(b.Key)), true
+		}
 		return fmt.Sprintf("%s:%s", spec.Field, vlQuote(fmt.Sprint(b.Key))), true
 	case "histogram":
 		start := toFloat64Any(b.Key)
@@ -160,7 +166,7 @@ func bucketTopHitsFilter(spec query.AggSpec, b response.ESAggBucket) (string, bo
 		if err != nil || step <= 0 {
 			return "", false
 		}
-		return fmt.Sprintf("%s:>=%v AND %s:<%v", spec.Field, start, spec.Field, start+step), true
+		return fmt.Sprintf("%s:>=%v AND %s:<%v", spec.BackendField(), start, spec.BackendField(), start+step), true
 	}
 	return "", false
 }

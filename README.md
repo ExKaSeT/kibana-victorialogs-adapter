@@ -10,13 +10,13 @@ A Go service that lets Kibana query VictoriaLogs. It translates the Elasticsearc
 | Elasticsearch | **8.19.25** | Reference backend for comparison |
 | VictoriaLogs | **v1.54.0** | Log backend behind the adapter |
 
-The adapter advertises Elasticsearch 8.19.25 by default. The comparison used digest-pinned images. The release baseline is the squashed revision `d085d3c`. Its build and test inputs match `39f54c1`, which was used for the saved-object restart check. See the [comparison images](docker/docker-compose.compatibility.yml) and [recorded runs](docs/compatibility/TEST-SPEC-STATUS.md).
+The adapter advertises Elasticsearch 8.19.25 by default. The compatibility baseline is the squashed revision `dfd6382`. Its build and test inputs match the clean `1c6c910` snapshot used for the control run, including saved-object restart checks. See the [comparison images](docker/docker-compose.compatibility.yml) and [control run results](docs/compatibility/TEST-SPEC-STATUS.md).
 
 ## Compatibility
 
 | Area | Verified behavior and limits |
 |---|---|
-| Classic Discover with KQL | Data views, field and free-text filters, time windows, histogram interactions, sorting, local pagination, and server-side **Load more**. The selected Classic KQL corpus passed on both stacks. Explicit empty strings require ingest metadata when VictoriaLogs drops the field. |
+| Classic Discover with KQL | Data views, KQL, visual filters, Top values, time windows, histograms, sorting, local pagination and server-side **Load more**. With `PROXY_STREAM_FIELDS`, eligible exact filters use VictoriaLogs stream selectors. Explicit empty strings require ingest metadata when VictoriaLogs drops the field. |
 | Dashboards and Lens | The tested scenarios cover opening and reopening saved-search panels, filtering, empty panels, **Open in Discover**, editing treemap and pie, and panel-local time ranges. Aggregation support varies by operation and nesting. |
 | Saved objects | A restart using the same bbolt volume preserves the tested dashboard, search, and data view. Upgrades from older Kibana versions need separate validation. |
 | Tenants | A single VictoriaLogs endpoint can serve several logical tenants selected by configured index patterns. Separate searches and per-item `_msearch` routing were verified. Enforce access to tenant routes at the ingress. |

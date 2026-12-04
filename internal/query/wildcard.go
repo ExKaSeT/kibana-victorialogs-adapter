@@ -7,7 +7,10 @@ import (
 	"strings"
 )
 
-type WildcardHandler struct{ fieldTypes map[string]string }
+type WildcardHandler struct {
+	fieldTypes     map[string]string
+	keywordAliases keywordAliases
+}
 
 func (h *WildcardHandler) QueryType() string { return "wildcard" }
 
@@ -18,7 +21,7 @@ func (h *WildcardHandler) Translate(node ASTNode) (string, error) {
 	}
 	switch h.fieldTypes[n.Field] {
 	case "keyword", "constant_keyword", "wildcard":
-		return regexpFilter(n.Field, "^(?:"+wildcardPattern(n.Pattern, ".", ".*")+")$"), nil
+		return regexpFilter(h.keywordAliases.source(n.Field), "^(?:"+wildcardPattern(n.Pattern, ".", ".*")+")$"), nil
 	}
 	return n.Field + ":" + n.Pattern, nil
 }

@@ -72,6 +72,7 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		Streams:       []string{defaultStream},
 		Version:       cfg.ESVersion,
 		IndexMappings: store.IndexMappings,
+		StreamFields:  cfg.Search.StreamFields,
 	})
 
 	m := metrics.New()

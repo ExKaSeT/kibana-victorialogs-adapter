@@ -13,13 +13,15 @@ import (
 type MatchNode struct {
 	Field, Query, Operator string
 	phrase                 bool
+	streamExact            bool
 }
 
 func (n *MatchNode) NodeType() string { return "match" }
 
 type MatchHandler struct {
-	fieldTypes    map[string]string
-	unknownAsText bool
+	fieldTypes     map[string]string
+	unknownAsText  bool
+	keywordAliases keywordAliases
 }
 
 func (h *MatchHandler) QueryType() string { return "match" }
@@ -29,8 +31,9 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("match handler: wrong node type")
 	}
+	field := h.keywordAliases.source(n.Field)
 	typ := h.fieldTypes[n.Field]
-	if filter, handled, err := matchScalar(n.Field, typ, n.Query); handled {
+	if filter, handled, err := matchScalar(field, typ, n.Query); handled {
 		return filter, err
 	}
 	if (typ == "text" || typ == "" && h.unknownAsText) && len(strings.Fields(n.Query)) > 0 {
@@ -47,7 +50,7 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 	if n.Operator == "and" {
 		parts := make([]string, len(esc))
 		for i, t := range esc {
-			parts[i] = vlPhrase(n.Field, t)
+			parts[i] = vlPhrase(field, t)
 		}
 		return strings.Join(parts, " AND "), nil
 	}
@@ -57,11 +60,15 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 // MatchPhraseNode represents a phrase query on a text or keyword field.
 type MatchPhraseNode struct {
 	Field, Query string
+	streamExact  bool
 }
 
 func (n *MatchPhraseNode) NodeType() string { return "match_phrase" }
 
-type MatchPhraseHandler struct{ fieldTypes map[string]string }
+type MatchPhraseHandler struct {
+	fieldTypes     map[string]string
+	keywordAliases keywordAliases
+}
 
 func (h *MatchPhraseHandler) QueryType() string { return "match_phrase" }
 
@@ -70,8 +77,9 @@ func (h *MatchPhraseHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("match_phrase handler: wrong node type")
 	}
+	field := h.keywordAliases.source(n.Field)
 	typ := h.fieldTypes[n.Field]
-	if filter, handled, err := matchScalar(n.Field, typ, n.Query); handled {
+	if filter, handled, err := matchScalar(field, typ, n.Query); handled {
 		return filter, err
 	}
 	if typ == "text" {
@@ -132,7 +140,7 @@ type MatchPhrasePrefixNode struct {
 
 func (n *MatchPhrasePrefixNode) NodeType() string { return "match_phrase_prefix" }
 
-type MatchPhrasePrefixHandler struct{}
+type MatchPhrasePrefixHandler struct{ keywordAliases keywordAliases }
 
 func (h *MatchPhrasePrefixHandler) QueryType() string { return "match_phrase_prefix" }
 
@@ -141,7 +149,7 @@ func (h *MatchPhrasePrefixHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("match_phrase_prefix handler: wrong node type")
 	}
-	return vlPhrase(n.Field, prefixExpr(n.Query)), nil
+	return vlPhrase(h.keywordAliases.source(n.Field), prefixExpr(n.Query)), nil
 }
 
 // MatchBoolPrefixNode is the ES "match_bool_prefix" query: every term but the
@@ -153,7 +161,7 @@ type MatchBoolPrefixNode struct {
 
 func (n *MatchBoolPrefixNode) NodeType() string { return "match_bool_prefix" }
 
-type MatchBoolPrefixHandler struct{}
+type MatchBoolPrefixHandler struct{ keywordAliases keywordAliases }
 
 func (h *MatchBoolPrefixHandler) QueryType() string { return "match_bool_prefix" }
 
@@ -167,13 +175,14 @@ func (h *MatchBoolPrefixHandler) Translate(node ASTNode) (string, error) {
 		return matchAllLogsQL, nil
 	}
 	esc := escapeTerms(terms)
+	field := h.keywordAliases.source(n.Field)
 	parts := make([]string, len(esc))
 	for i, t := range esc {
 		if i == len(esc)-1 {
-			parts[i] = vlPhrase(n.Field, t+prefixAny)
+			parts[i] = vlPhrase(field, t+prefixAny)
 			continue
 		}
-		parts[i] = vlPhrase(n.Field, t)
+		parts[i] = vlPhrase(field, t)
 	}
 	sep := " AND "
 	if n.Operator == "or" {

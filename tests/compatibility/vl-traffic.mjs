@@ -67,6 +67,7 @@ function handleTraffic(upstream, records, incoming, outgoing) {
       path, status: response.statusCode, rows: 0, bytes: 0,
       query: url.searchParams.get('query'),
       start: url.searchParams.get('start'), end: url.searchParams.get('end'),
+      accountID: headers.accountid, projectID: headers.projectid,
       limit: url.searchParams.get('limit'),
     };
     const count = new TrafficCounter(record, (finished) => {

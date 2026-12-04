@@ -7,6 +7,7 @@ import { breakdownFixture, classicHistogramFixture, dashboardDiscoverFixture, da
 import { dateNanosSort, dateNanosSource } from './date-nanos.mjs';
 import { discoverFilterEditor, filterEditorFixture } from './discover-filter-editor.mjs';
 import { discoverMultiField, inferredMultiFieldFixture, multiFieldFixture, prepareMultiField } from './discover-multi-field.mjs';
+import { discoverStreamFields, prepareStreamFields, streamFieldsFixture } from './discover-stream-fields.mjs';
 import { discoverESQL, discoverESQLHistogram, discoverESQLPagination, esqlDiscoverFixture, esqlHistogramDiscoverFixture, prepareESQLHistogram } from './discover-esql.mjs';
 import { esqlFilter, esqlFilterSource } from './esql-rest.mjs';
 import { discoverMixedDates, mixedDateFixture, prepareMixedDates } from './discover-mixed-dates.mjs';
@@ -28,6 +29,7 @@ const victorialogs = 'http://victorialogs:9428';
 const version = '8.19.25';
 const readinessTimeout = Number(process.env.COMPAT_READY_TIMEOUT_MS ?? 180_000);
 const multiTenantCompose = 'docker compose -p kvl-compat-tenants -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-multi-tenant.yml';
+const streamFieldsCompose = 'docker compose -p kvl-stream-fields -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-traffic.yml -f docker/docker-compose.compatibility-stream-fields.yml';
 const kibanaSource = '3544eac4694b201b2dfb2ece54b8d28c08389679';
 const stands = {
   baseline: { backend: elasticsearch, kibana: 'http://kibana-reference:5601' },
@@ -151,14 +153,29 @@ const cases = {
     prepare: prepareUI,
     load: async () => discoverFilterEditor,
   },
+  'DISC-STREAM-FIELDS': {
+    isolated: true,
+    requirement: 'Classic Discover applies keyword stream filters, preserves counts and carries the selector across Load more.',
+    source: {
+      sha: kibanaSource,
+      file: 'src/platform/test/functional/apps/discover/group5/_filter_editor.ts',
+      variant: 'adapter-specific',
+      note: 'Reuses the filter editor, sidebar and cursor actions to check keyword results and the upstream VictoriaLogs selector.',
+    },
+    dataset: streamFieldsFixture,
+    prepare: prepareStreamFields,
+    load: async () => discoverStreamFields,
+    reproduction: `${streamFieldsCompose} build checks
+${streamFieldsCompose} run -T --build --rm checks case DISC-STREAM-FIELDS`,
+  },
   'DISC-SIDEBAR-MULTI-FIELD': {
     isolated: true,
-    requirement: 'Discover top values and +/- use the declared keyword multi-field and respect ignore_above.',
+    requirement: 'Discover top values, +/- and exact long-value searches use the declared keyword multi-field.',
     source: {
       sha: kibanaSource,
       file: 'src/platform/test/functional/apps/discover/group6/_sidebar_field_stats.ts',
       variant: 'ported',
-      note: 'Reuses the pinned field statistics popover and adds the reported sage_env multi-field, exact filter IDs, and a long-value existence check.',
+      note: 'Reuses the pinned field statistics popover and adds the reported sage_env multi-field, exact filter IDs, and existence and exact-search controls for long ASCII and Unicode values.',
     },
     dataset: multiFieldFixture,
     prepare: prepareMultiField,

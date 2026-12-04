@@ -1,5 +1,7 @@
 # Observed Kibana 8.19.25 compatibility defects
 
+> Архив до сокращения документации. Текущие требования, команды и результаты приведены в [актуальной спеке](../KIBANA-8.19.25-TEST-SPEC.md), [руководстве](../TESTING.md) и [статусе](../TEST-SPEC-STATUS.md).
+
 The first P0 pagination findings were reproduced on adapter revision `670dd192d07e904f7e17f14d311128f00855adbc` with the starter tests in the working tree. The original upstream case passed in the Elasticsearch Gradle runner at the pinned commit. The ported case also passed the original assertions for all four pages against the Elasticsearch 8.19.25 reference container. [Upstream search_after REST case](https://github.com/elastic/elasticsearch/blob/104cb8651ae63460f8147c582dcdbf5c38451712/rest-api-spec/src/yamlRestTest/resources/rest-api-spec/test/search/90_search_after.yml)
 
 Run the case in a fresh disposable project. Bring it down before starting another Compose project. The JSON report includes each request and its comparison result.
@@ -324,7 +326,7 @@ docker compose -p kvl-compat-dash -f docker/docker-compose.compatibility.yml dow
 
 ## DISC-KQL-PRESENCE-01 · Distinguish an empty keyword from missing and null
 
-**Fixed for rows ingested with empty-field metadata.** After the candidate fixture supplies `_kvl_empty_fields`, all five checks pass. The adapter restores `present: ""` in the hit and excludes the metadata field from the response. Existing rows that were ingested without a marker have no distinction to restore. [Ingestion contract](../API.md#empty-keyword-strings)
+**Fixed for rows ingested with empty-field metadata.** After the candidate fixture supplies `_kvl_empty_fields`, all five checks pass. The adapter restores `present: ""` in the hit and excludes the metadata field from the response. Existing rows that were ingested without a marker have no distinction to restore. [Ingestion contract](../../API.md#empty-keyword-strings)
 
 Reproduced on `e40cb48` with equivalent keyword mappings. Both stands pass `extension.raw:css` and `absent_field:*`. The reference retains `present: ""`. The raw VictoriaLogs response already omits `present` from the empty, null, and missing rows before the adapter formats the hits. The report includes the raw row observations, outgoing DSL, and a Playwright trace in `var/compatibility/2026-11-24T07-04-47.764Z/`.
 
@@ -419,7 +421,7 @@ transitions from the beginning of the first requested bucket through the end
 of the search window. Both Lens branches passed, with the saved badge, empty
 state, restored XY chart, and no search errors. The repeat is in
 `var/compatibility/2026-11-24T09-56-05.551Z/`. Child metrics and buckets still
-require compatible native date grouping. [Aggregation limits](../API.md#aggregation-coverage)
+require compatible native date grouping. [Aggregation limits](../../API.md#aggregation-coverage)
 
 On `3d64176` with corrected fixture mappings, both stands report
 `bytes: long` and `ip: ip`. The reference renders an empty panel in the

@@ -17,7 +17,7 @@ const (
 	defaultListenAddress = "0.0.0.0"
 	defaultListenPort    = 9200
 	defaultVLURL         = "http://localhost:9428"
-	defaultFieldCacheTTL = 60 * time.Second
+	defaultFieldCacheTTL = 5 * time.Minute
 	defaultFieldCacheMax = 1000
 	defaultLogLevel      = "info"
 	defaultLogFormat     = "json"
@@ -49,6 +49,8 @@ type SearchConfig struct {
 	// StreamThreshold streams _search responses when the requested size is at
 	// least this value; 0 disables streaming.
 	StreamThreshold int
+	// StreamFields are log fields already present in VictoriaLogs stream labels.
+	StreamFields []string
 }
 
 // TenantRule routes queries whose index matches IndexPattern (glob) to a
@@ -118,6 +120,11 @@ func (c *Config) Validate() error {
 	if c.Search.StreamThreshold < 0 {
 		return fmt.Errorf("search.stream_threshold must be >= 0")
 	}
+	for _, field := range c.Search.StreamFields {
+		if err := validateStreamField(field); err != nil {
+			return err
+		}
+	}
 	if !esVersionRe.MatchString(c.ESVersion) {
 		return fmt.Errorf("invalid es_version %q: must be X.Y.Z", c.ESVersion)
 	}
@@ -181,6 +188,11 @@ func Load() (*Config, error) {
 	}
 	cfg := defaults()
 	applyEnvOverrides(cfg)
+	fields, err := parseStreamFieldsEnv(os.Getenv("PROXY_STREAM_FIELDS"))
+	if err != nil {
+		return nil, err
+	}
+	cfg.Search.StreamFields = fields
 	return cfg, nil
 }
 

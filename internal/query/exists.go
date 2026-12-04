@@ -7,7 +7,7 @@ import (
 	"example.com/kibana-victorialogs-adapter/internal/logfields"
 )
 
-type ExistsHandler struct{}
+type ExistsHandler struct{ keywordAliases keywordAliases }
 
 func (h *ExistsHandler) QueryType() string { return "exists" }
 
@@ -16,14 +16,18 @@ func (h *ExistsHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("expected ExistsNode, got %T", node)
 	}
-	if n.Field == logfields.EmptyFields {
-		return "(* AND NOT *)", nil
+	return fieldExists(h.keywordAliases.source(n.Field)), nil
+}
+
+func fieldExists(field string) string {
+	if field == logfields.EmptyFields {
+		return "(* AND NOT *)"
 	}
-	nonempty := strconv.Quote(n.Field) + ":*"
-	if !logfields.CanBeEmpty(n.Field) {
-		return nonempty, nil
+	nonempty := strconv.Quote(field) + ":*"
+	if !logfields.CanBeEmpty(field) {
+		return nonempty
 	}
-	return "(" + nonempty + " OR " + emptyValue(n.Field) + ")", nil
+	return "(" + nonempty + " OR " + emptyValue(field) + ")"
 }
 
 func emptyValue(field string) string {

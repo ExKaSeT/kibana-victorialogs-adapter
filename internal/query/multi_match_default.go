@@ -15,7 +15,10 @@ type multiMatchNode struct {
 
 func (n *multiMatchNode) NodeType() string { return "multi_match" }
 
-type multiMatchHandler struct{ defaultFields []string }
+type multiMatchHandler struct {
+	defaultFields  []string
+	keywordAliases keywordAliases
+}
 
 func (h multiMatchHandler) QueryType() string { return "multi_match" }
 
@@ -51,6 +54,10 @@ func (h multiMatchHandler) Translate(node ASTNode) (string, error) {
 	}
 	parts := make([]string, 0, len(fields))
 	for _, field := range fields {
+		if source := h.keywordAliases[field]; source != "" {
+			parts = append(parts, exactValue(source, n.text))
+			continue
+		}
 		prefix := strconv.Quote(field)
 		if name, wildcard := strings.CutSuffix(field, "*"); wildcard {
 			prefix = "*"

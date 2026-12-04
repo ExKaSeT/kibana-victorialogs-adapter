@@ -58,13 +58,13 @@ func (p *Proxy) fetchDiscoverTimePage(ctx context.Context, logsQL string, tr que
 		if !window.End.IsZero() && !window.Start.Before(window.End) {
 			return nil
 		}
-		q := materializeKeywordSubfields(logsQL, keywordSubfields(ctx), true)
+		q := logsQL
 		if limit > 0 {
 			// A plain filter with an HTTP limit returns newest rows by default.
-			// Materialized fields and oldest-first reads use an explicit sort.
+			// Pipelines and oldest-first reads use an explicit sort.
 			if !selection.desc {
 				q += " | sort by (_time asc)"
-			} else if _, pipes := splitLogsQLFilter(q); pipes != "" {
+			} else if query.HasPipeline(q) {
 				q += " | sort by (_time desc)"
 			}
 		}

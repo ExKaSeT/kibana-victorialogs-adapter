@@ -17,6 +17,25 @@ flowchart LR
 3. `internal/proxy` executes search and aggregation plans, applying buffered ordering and paging when needed. `internal/response` formats Elasticsearch-shaped hits and rebuilds aggregation trees. Eligible plain searches stream hits as one JSON response.
 4. `internal/metadata` serves declared logical mappings, fallback field discovery and compatibility responses. Search uses the same field definitions as discovery, including virtual `.keyword` subfields. Security probes return synthetic identity and privileges. The reverse proxy enforces user access.
 
+### Stream selectors
+
+`internal/metadata` marks discovered fields from `PROXY_STREAM_FIELDS` and their
+virtual keyword subfields in the automatic schema. Search resolves each field
+against all selected index definitions. Declared mappings and physical
+subfields keep their own definitions.
+
+The DSL translator applies virtual keyword filters to their mapped source
+fields. The aggregation planner reads the same source columns and keeps the
+requested bucket paths and metric names for response formatting. Log index
+mapping writes reject `ignore_above`. The query path uses stored schemas
+without evaluating historical limits.
+
+`internal/query` extracts selectors from required exact comparisons in the
+parsed DSL. Each aggregation request inherits the filter for its own scope.
+`global` and zero-count term key discovery use the time window independently of
+the search filter. Selectors stay in the initial LogsQL expression. Hits,
+pagination, and counts use the same scoped filter. [Stream field rules](API.md#stream-fields)
+
 ## State and extension points
 
 - `internal/savedobjects` owns the bbolt transactions for saved objects, aliases, logical index metadata and startup migrations. One adapter process owns each database file. Opening a locked database times out after five seconds. A backup captures the bbolt state while the service is running.

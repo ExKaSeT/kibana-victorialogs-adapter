@@ -9,8 +9,9 @@ type MatchAllNode struct{}
 func (n *MatchAllNode) NodeType() string { return "match_all" }
 
 type TermNode struct {
-	Field string
-	Value string
+	Field       string
+	Value       string
+	streamExact bool
 }
 
 func (n *TermNode) NodeType() string { return "term" }

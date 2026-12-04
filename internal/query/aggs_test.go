@@ -269,20 +269,46 @@ func TestBuildAggPlan_FieldStatsSampler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	queries, annotated := planQueries(t, "fixture:sample", specs)
-	if len(queries) != 3 || len(annotated) != 2 {
+	base := `_stream:{app="fixture"}`
+	queries, annotated, err := BuildAggPlan(base, AggPlanOpts{
+		KeywordAliases: map[string]string{"sage_env.keyword": "sage_env"},
+	}, specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(queries) != 2 || len(annotated) != 2 {
 		t.Fatalf("queries = %+v, annotated = %+v", queries, annotated)
 	}
 	scope := annotated[0].GroupPart
 	wants := []struct{ key, logsQL string }{
-		{"|" + scope, "fixture:sample | sort by (_time desc, _stream_id, _msg, _id) limit 5000 | stats count() as count, count(sage_env.keyword) as __m0"},
-		{"sage_env.keyword|" + scope, "fixture:sample | sort by (_time desc, _stream_id, _msg, _id) limit 5000 | stats by (sage_env.keyword) count() as count"},
-		{"", "fixture:sample | stats count() as count, count(sage_env.keyword) as __m1"},
+		{"sage_env.keyword|" + scope, base + " | sort by (_time desc, _stream_id, _msg, _id) limit 5000 | stats by (sage_env) count() as count, count(sage_env) as __sample_value_count"},
+		{"", base + " | stats count() as count, count(sage_env) as __m0"},
 	}
 	for i, want := range wants {
 		if got := queries[i]; got.Key() != want.key || got.LogsQL != want.logsQL {
 			t.Errorf("query %d = %+v, want key %q and query %q", i, got, want.key, want.logsQL)
 		}
+	}
+}
+
+func TestBuildAggPlan_SamplerWithDifferentFields(t *testing.T) {
+	specs, err := ParseAggs([]byte(`{"aggs":{"sample":{"sampler":{"shard_size":5},"aggs":{
+		"sample_count":{"value_count":{"field":"state"}},
+		"top_values":{"terms":{"field":"host"}}
+	}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queries, annotated := planQueries(t, "*", specs)
+	if len(queries) != 2 || annotated[0].SampleGroupPart != "" {
+		t.Fatalf("expected separate sampler and terms queries, got %+v", queries)
+	}
+	prefix := "* | sort by (_time desc, _stream_id, _msg, _id) limit 5"
+	if got, want := queries[0].LogsQL, prefix+" | stats count() as count, count(state) as __m0"; got != want {
+		t.Errorf("sampler totals query = %q, want %q", got, want)
+	}
+	if got, want := queries[1].LogsQL, prefix+" | stats by (host) count() as count"; got != want {
+		t.Errorf("sampler terms query = %q, want %q", got, want)
 	}
 }
 

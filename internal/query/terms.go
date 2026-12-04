@@ -10,13 +10,14 @@ import (
 
 // TermsNode is the ES "terms" query: a field matching any of a value set.
 type TermsNode struct {
-	Field  string
-	Values []string
+	Field       string
+	Values      []string
+	streamExact bool
 }
 
 func (n *TermsNode) NodeType() string { return "terms" }
 
-type TermsHandler struct{}
+type TermsHandler struct{ keywordAliases keywordAliases }
 
 func (h *TermsHandler) QueryType() string { return "terms" }
 
@@ -37,12 +38,17 @@ func (h *TermsHandler) Translate(node ASTNode) (string, error) {
 		}
 		quoted = append(quoted, strconv.Quote(v))
 	}
+	source := h.keywordAliases.source(n.Field)
 	if len(quoted) == 0 {
-		return emptyValue(n.Field), nil
+		return emptyValue(source), nil
 	}
-	in := fmt.Sprintf("%s:in(%s)", n.Field, strings.Join(quoted, ","))
+	field := source
+	if !bareTerm.MatchString(field) {
+		field = strconv.Quote(field)
+	}
+	in := fmt.Sprintf("%s:in(%s)", field, strings.Join(quoted, ","))
 	if includesEmpty {
-		return "(" + in + " OR " + emptyValue(n.Field) + ")", nil
+		return "(" + in + " OR " + emptyValue(source) + ")", nil
 	}
 	return in, nil
 }
@@ -162,10 +168,12 @@ func parseTerms(data json.RawMessage) (ASTNode, error) {
 	}
 	for field, raw := range fields {
 		values := make([]string, 0, len(raw))
+		exact := len(fields) == 1
 		for _, v := range raw {
+			exact = exact && exactStreamScalar(v)
 			values = append(values, formatValue(v))
 		}
-		return &TermsNode{Field: field, Values: values}, nil
+		return &TermsNode{Field: field, Values: values, streamExact: exact}, nil
 	}
 	return nil, fmt.Errorf("empty terms query")
 }

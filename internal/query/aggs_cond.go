@@ -36,18 +36,13 @@ func (p *aggPlanner) walkCond(s AggSpec, path []string) (AggSpec, error) {
 	if err != nil {
 		return s, err
 	}
-	chain := strings.Join(p.condChain, " AND ")
 	s.Conds = make([]string, 0, len(buckets))
 	s.CondLabels = make([]string, 0, len(buckets))
 	for _, b := range buckets {
-		combined := b.cond
-		if chain != "" {
-			combined = chain + " AND " + b.cond
-		}
 		p.condChain = append(p.condChain, b.cond)
 		d := p.draft(path)
-		d.extraFilter = combined
-		s.Conds = append(s.Conds, combined)
+		d.extraFilter = joinAggFilters(p.condChain...)
+		s.Conds = append(s.Conds, d.disc)
 		s.CondLabels = append(s.CondLabels, b.label)
 		if err := p.walkSubAggs(&s, path); err != nil {
 			return s, err
@@ -60,10 +55,10 @@ func (p *aggPlanner) walkCond(s AggSpec, path []string) (AggSpec, error) {
 // walkRareTerms plans rare_terms like terms but sorted ascending (least
 // frequent first) — there is no per-bucket filter.
 func (p *aggPlanner) walkRareTerms(s AggSpec, path []string) (AggSpec, error) {
-	s.GroupPart = s.Field
-	nodePath := append(append([]string{}, path...), s.Field)
+	s.GroupPart = p.groupPart(s.Field, s.BackendField())
+	nodePath := append(append([]string{}, path...), s.GroupPart)
 	d := p.draft(nodePath)
-	d.extraFilter = strings.Join(p.condChain, " AND ")
+	d.extraFilter = joinAggFilters(p.condChain...)
 	d.sortDir = "asc"
 	if s.Size > 0 {
 		d.sortLimit = s.Size
@@ -95,6 +90,9 @@ func condBuckets(s AggSpec, tr *Translator) ([]condBucket, error) {
 	case "filters", "adjacency_matrix":
 		return filtersBuckets(s, tr)
 	case "missing":
+		if s.SourceField != "" {
+			return []condBucket{{cond: "NOT " + fieldExists(s.SourceField)}}, nil
+		}
 		return []condBucket{{cond: "-" + s.Field + ":*"}}, nil
 	case "range":
 		return rangeBuckets(s)
@@ -158,10 +156,10 @@ func rangeBuckets(s AggSpec) ([]condBucket, error) {
 		rm, _ := r.(map[string]any)
 		var conds []string
 		if from, ok := rm["from"]; ok {
-			conds = append(conds, fmt.Sprintf("%s:>=%s", s.Field, formatValue(from)))
+			conds = append(conds, fmt.Sprintf("%s:>=%s", s.BackendField(), formatValue(from)))
 		}
 		if to, ok := rm["to"]; ok {
-			conds = append(conds, fmt.Sprintf("%s:<%s", s.Field, formatValue(to)))
+			conds = append(conds, fmt.Sprintf("%s:<%s", s.BackendField(), formatValue(to)))
 		}
 		out = append(out, condBucket{label: rangeLabel(rm, i), cond: strings.Join(conds, " AND ")})
 	}
@@ -203,7 +201,7 @@ func ipRangeBuckets(s AggSpec) ([]condBucket, error) {
 	for i, r := range ranges {
 		rm, _ := r.(map[string]any)
 		from, to := ipRangeBounds(rm)
-		out = append(out, condBucket{label: rangeLabel(rm, i), cond: fmt.Sprintf("%s:ipv4_range(\"%s\",\"%s\")", s.Field, from, to)})
+		out = append(out, condBucket{label: rangeLabel(rm, i), cond: fmt.Sprintf("%s:ipv4_range(\"%s\",\"%s\")", s.BackendField(), from, to)})
 	}
 	return out, nil
 }

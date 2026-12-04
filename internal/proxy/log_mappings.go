@@ -21,6 +21,9 @@ func (p *Proxy) createLogIndex(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !validateLogMapping(w, request.Mappings) {
+		return
+	}
 	if p.savedobjects != nil {
 		meta := savedobjects.IndexMeta{Mappings: request.Mappings, Declared: true}
 		if err := p.savedobjects.Store.SetIndexMeta(index, meta); err != nil {
@@ -32,6 +35,14 @@ func (p *Proxy) createLogIndex(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"acknowledged": true, "shards_acknowledged": true, "index": index,
 	})
+}
+
+func validateLogMapping(w http.ResponseWriter, mapping json.RawMessage) bool {
+	if err := metadata.ValidateLogMapping(mapping); err != nil {
+		writeTypedJSONError(w, http.StatusBadRequest, "illegal_argument_exception", err.Error())
+		return false
+	}
+	return true
 }
 
 func logFieldTypes(fieldsByIndex map[string]map[string]metadata.MappingField) map[string]string {

@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"example.com/kibana-victorialogs-adapter/internal/metadata"
@@ -116,6 +118,16 @@ func (p *Proxy) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	if isBareIndexCreate(r.Method, r.URL.Path) {
 		p.createLogIndex(w, r)
 		return
+	}
+	if r.Body != nil && r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/_mapping") {
+		var mapping json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&mapping); err != nil && err != io.EOF {
+			writeJSONError(w, http.StatusBadRequest, "invalid log mappings")
+			return
+		}
+		if !validateLogMapping(w, mapping) {
+			return
+		}
 	}
 	// POST /{index}/_update_by_query and /_delete_by_query on non-saved-object
 	// indices are acknowledged as no-ops — VL-backed indices aren't ES-mutable,

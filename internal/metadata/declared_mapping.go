@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"encoding/json"
+	"fmt"
 	"path"
 	"strings"
 )
@@ -15,8 +16,9 @@ type MappingField struct {
 	Fielddata   bool                    `json:"fielddata,omitempty"`
 	Properties  map[string]MappingField `json:"properties,omitempty"`
 	Fields      map[string]MappingField `json:"fields,omitempty"`
-	IgnoreAbove *int                    `json:"ignore_above,omitempty"`
 	SourceField string                  `json:"-"`
+	// StreamField identifies a stream label from the automatic schema.
+	StreamField string `json:"-"`
 }
 
 // ParseMappingFields returns declarations keyed by their full field paths.
@@ -34,7 +36,7 @@ func flattenMappingFields(out map[string]MappingField, prefix, source string, fi
 	for name, field := range fields {
 		key := prefix + name
 		field.SourceField = source
-		if field.Type != "" {
+		if current := out[key]; field.Type != "" && (current.Type == "" || source == "" || current.SourceField != "") {
 			out[key] = field
 		}
 		flattenMappingFields(out, key+".", "", field.Properties)
@@ -78,4 +80,48 @@ func (r *Registry) declaredMappings(selector string) map[string]json.RawMessage 
 		return nil
 	}
 	return MatchMappings(r.indexMappings(), selector)
+}
+
+// ValidateLogMapping applies to new declarations only. Stored JSON is read
+// as-is, and ParseMappingFields ignores deprecated field parameters.
+func ValidateLogMapping(raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var mapping map[string]any
+	if err := json.Unmarshal(raw, &mapping); err != nil {
+		return fmt.Errorf("invalid log mappings: %w", err)
+	}
+	return validateMappingNode(mapping, "")
+}
+
+func validateMappingNode(node map[string]any, path string) error {
+	if _, exists := node["ignore_above"]; exists {
+		if path == "" {
+			path = "mappings"
+		}
+		return fmt.Errorf("ignore_above is not supported for log field %q", strings.TrimSuffix(path, "."))
+	}
+	for _, key := range []string{"properties", "fields"} {
+		children, _ := node[key].(map[string]any)
+		for name, child := range children {
+			if err := validateMappingNode(asMappingObject(child), path+name+"."); err != nil {
+				return err
+			}
+		}
+	}
+	templates, _ := node["dynamic_templates"].([]any)
+	for _, entry := range templates {
+		for name, spec := range asMappingObject(entry) {
+			if err := validateMappingNode(asMappingObject(asMappingObject(spec)["mapping"]), "dynamic_templates."+name+"."); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func asMappingObject(value any) map[string]any {
+	object, _ := value.(map[string]any)
+	return object
 }
