@@ -10,7 +10,7 @@ A Go service that lets Kibana query VictoriaLogs. It translates the Elasticsearc
 | Elasticsearch | **8.19.25** | Reference backend for comparison |
 | VictoriaLogs | **v1.54.0** | Log backend behind the adapter |
 
-The adapter advertises Elasticsearch 8.19.25 by default. The compatibility baseline is the squashed revision `dfd6382`. Its build and test inputs match the clean `1c6c910` snapshot used for the control run, including saved-object restart checks. See the [comparison images](docker/docker-compose.compatibility.yml) and [control run results](docs/compatibility/TEST-SPEC-STATUS.md).
+The adapter advertises Elasticsearch 8.19.25 by default. The squashed revision `a7a1bb8` has the same build and test inputs as the clean `1c6c910` snapshot used for the control run, including saved-object restart checks. See the [comparison images](docker/docker-compose.compatibility.yml) and [control run results](docs/compatibility/TEST-SPEC-STATUS.md).
 
 ## Compatibility
 
@@ -56,7 +56,9 @@ docker run -d --name adapter-kibana \
 
 In Kibana, create a data view such as `logs*` with time field `@timestamp`, then open Discover. [Open Kibana](http://127.0.0.1:5601)
 
-The adapter image runs as UID/GID `1001:1001` and opens `/data/savedobjects.db`. Reuse the same volume when replacing the container. For an existing database or a bind mount, see [Setup](docs/SETUP.md).
+The adapter image runs as UID/GID `1001:1001` and opens `/data/savedobjects.db`. Reuse the same volume when replacing the container. For an existing database or a bind mount, see [Setup](docs/SETUP.md#persistent-storage).
+
+Field discovery refreshes in the background on the first request after `PROXY_FIELD_CACHE_TTL` expires (default `5m`). Enable `PROXY_STREAM_FIELDS` for fields that already match labels in VictoriaLogs. These settings and the optional response streaming threshold are listed in the [environment example](.env.example) and [configuration reference](docs/SETUP.md#configuration).
 
 ## Reference
 

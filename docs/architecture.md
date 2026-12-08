@@ -14,7 +14,7 @@ flowchart LR
 
 1. `cmd/proxy/main.go` wires the HTTP router. `internal/proxy` routes indexed searches, root saved-object operations, metadata and security probes. It also serves health, metrics, backup and OpenAPI endpoints.
 2. Kibana translates Classic KQL to Elasticsearch Query DSL. `internal/query` parses that DSL, extracts time bounds and translates it to LogsQL. `internal/tenant` resolves the index pattern and `internal/backend` sends tenant headers to VictoriaLogs. Each `_msearch` item resolves its route independently.
-3. `internal/proxy` executes search and aggregation plans, applying buffered ordering and paging when needed. `internal/response` formats Elasticsearch-shaped hits and rebuilds aggregation trees. Eligible plain searches stream hits as one JSON response.
+3. `internal/proxy` executes search and aggregation plans. Eligible time-sorted Discover pages use a bounded VictoriaLogs selection and resolve ties at the page boundary. Other ordered searches can scan all matches. Eligible plain searches stream hits as one JSON response. `internal/response` formats hits and rebuilds aggregation trees. For eligible Top values requests, the aggregation planner computes buckets and the value count from a single sample in VictoriaLogs.
 4. `internal/metadata` serves declared logical mappings, fallback field discovery and compatibility responses. Search uses the same field definitions as discovery, including virtual `.keyword` subfields. Security probes return synthetic identity and privileges. The reverse proxy enforces user access.
 
 ### Stream selectors
@@ -39,6 +39,6 @@ pagination, and counts use the same scoped filter. [Stream field rules](API.md#s
 ## State and extension points
 
 - `internal/savedobjects` owns the bbolt transactions for saved objects, aliases, logical index metadata and startup migrations. One adapter process owns each database file. Opening a locked database times out after five seconds. A backup captures the bbolt state while the service is running.
-- Scroll contexts and the field discovery cache are process-local. They are recreated after restart. Large ordered searches may buffer matching rows in memory.
+- Scroll contexts and the field discovery cache are process-local. Parallel requests share the first field discovery load. Once warm, the cache serves the last successful list while a single refresh runs after TTL expiry on demand. [Field cache configuration](SETUP.md#field-discovery-cache)
 - Extend Query DSL in `internal/query` through the handler registry. `BuildAggPlan` prepares bucket and metric queries. `response.FormatAggsMulti` assembles the aggregation tree and applies pipeline calculations.
 - Configuration comes from environment variables. Operational endpoints and storage setup are documented in [Setup](SETUP.md). Query behavior and limitations are documented in [API](API.md).

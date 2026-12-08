@@ -4,7 +4,7 @@ For the Docker deployment, provide one VictoriaLogs URL that the adapter contain
 
 ## Configuration
 
-Pass settings with Docker's `-e` or `--env-file` options. See the [environment example](../.env.example).
+The adapter reads environment variables at startup. Copy the example to your deployment's env file and set `PROXY_VL_URL` to an address reachable from the adapter container. With `docker run`, pass `--env-file` or `-e`. With Compose, pass the values to the adapter service through `env_file` or `environment`. The top-level `docker compose --env-file` supplies values for Compose interpolation. [Environment example](../.env.example)
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -15,9 +15,10 @@ Pass settings with Docker's `-e` or `--env-file` options. See the [environment e
 | `PROXY_LISTEN_ADDR`, `PROXY_PORT` | `0.0.0.0`, `9200` | Listener address and port |
 | `PROXY_LOG_LEVEL`, `PROXY_LOG_FORMAT` | `info`, `json` | `debug`/`info`/`warn`/`error` and `json` or `text` |
 | `PROXY_SCROLL_TTL` | `1m` | Scroll context TTL |
-| `PROXY_FIELD_CACHE_TTL`, `PROXY_FIELD_CACHE_MAX` | `5m`, `1000` | Field discovery cache TTL and field-name limit |
-| `PROXY_STREAM_THRESHOLD` | `1000` | Minimum requested size for eligible streaming searches. `0` disables streaming. |
-| `PROXY_STREAM_FIELDS` | Unset | Comma-separated field names already stored as VictoriaLogs stream labels. Enables keyword discovery and exact stream filters. |
+| `PROXY_FIELD_CACHE_TTL` | `5m` | How long a successful field list stays fresh. Use a positive duration such as `30s` or `5m`. |
+| `PROXY_FIELD_CACHE_MAX` | `1000` | Maximum discovered field names stored in the adapter cache. |
+| `PROXY_STREAM_THRESHOLD` | `1000` | Minimum requested `size` for eligible plain search responses to stream to the client. `0` disables response streaming. |
+| `PROXY_STREAM_FIELDS` | Unset | Comma-separated names of fields already stored as matching VictoriaLogs stream labels. Alters the inferred type and enables selectors for eligible exact filters. |
 | `PROXY_TENANTS` | Unset | Optional index-pattern to tenant rules |
 
 If you also set a Docker memory limit, leave headroom above `GOMEMLIMIT` for memory outside the Go runtime.
@@ -30,11 +31,11 @@ If VictoriaLogs and Kibana are containers on a shared user-defined Docker networ
 
 For several logical tenants on that VictoriaLogs endpoint, set `PROXY_TENANTS` to a comma-separated list such as `team-a-*=1:10,team-b-*=2:20`. The first matching pattern sets `AccountID` and `ProjectID`. Unmatched requests use the default tenant. Tenant rules route data requests. Restrict which indices and routes callers may use at the reverse proxy. See [Security](../SECURITY.md).
 
-The first request that needs field metadata waits for discovery across the full
-VictoriaLogs retention period. After the TTL expires, the next request starts a
-background refresh and continues with the last successful field list. New fields
-become available after the refresh completes. Refresh failures keep the last
-successful list and defer the next attempt for the shorter of 10 seconds and the TTL.
+### Field discovery cache
+
+The first request that needs inferred fields waits for a shared `/select/logsql/field_names?query=*` request. Discovery uses the default VictoriaLogs tenant and spans the full retention period. `PROXY_FIELD_CACHE_MAX` caps the list kept by the adapter after VictoriaLogs responds.
+
+After `PROXY_FIELD_CACHE_TTL` expires, the next request starts a background refresh and uses the last successful list. Idle adapters wait for the next request. Newly ingested field names become available after the refresh completes. Empty successful lists are cached. On failure, a warm cache keeps serving its last list and retries on a later request after the shorter of 10 seconds and the TTL.
 
 ### Stream fields
 
@@ -53,9 +54,13 @@ query:
 
 Before enabling the setting, check old time windows as well as current logs for each source and tenant. Compare IDs and counts from an exact log-field filter such as `app:="KEK"` and the matching selector `{app="KEK"}` in VictoriaLogs. The `stream_field_names` endpoint lists labels that occur in the selected results. It cannot verify coverage for all matching records. [VictoriaLogs query API](https://docs.victoriametrics.com/victorialogs/querying/#querying-stream-field-names)
 
-In a tenant-routed deployment, automatic mapping uses the adapter’s default VictoriaLogs field cache. A field present only in a routed tenant follows ordinary translation when the cache has not discovered its name.
+For discovered fields, the automatic mapping exposes the primary field as `keyword`. Eligible required exact filters on either `app` or the virtual `app.keyword` can use the same stream selector. In a tenant-routed deployment, automatic mapping uses the adapter’s default VictoriaLogs field cache. A field present only in a routed tenant follows ordinary translation when the cache has not discovered its name.
 
 After restarting the adapter, refresh the Data View field list so Kibana sees the automatic `keyword` mapping. To disable the setting, remove the variable, restart the adapter, and refresh the field list again. [Search behavior](API.md#stream-fields)
+
+### Search response streaming
+
+`PROXY_STREAM_THRESHOLD` controls how an eligible large indexed `_search` response is sent to Kibana. It is independent of VictoriaLogs stream selectors and the time-sorted Discover paging path. [Search eligibility](API.md#search-apis)
 
 ## Persistent storage
 

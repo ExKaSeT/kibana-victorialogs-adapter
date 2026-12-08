@@ -57,14 +57,13 @@ via `PUT /{index}` or any retained row in that tenant makes the target available
 Otherwise the item returns `index_not_found_exception` with status 404. Set
 `ignore_unavailable: true` in the NDJSON header to accept an empty result.
 
-For Discover's `@timestamp` sort in either direction with `_doc` as the second
-key, `from=0` and no collapse, VictoriaLogs selects a page plus one lookahead
-row. The adapter resolves equal timestamps using the entire millisecond for
-`date` or the entire nanosecond
-for `date_nanos` at a page boundary. On `search_after`, the adapter reads
-the cursor's timestamp group and then limits the read of the remaining rows
-in the requested direction. Exact totals and aggregations use the original
-filter and time window.
+For eligible Discover searches sorted by `@timestamp` and then `_doc`, with
+`from=0` and no collapse, VictoriaLogs selects a page plus one lookahead row
+in the requested direction. The adapter reads the full boundary group when
+needed to order equal timestamps, using millisecond precision for `date` and
+nanosecond precision for `date_nanos`. On `search_after`, it reads the cursor's
+timestamp group and limits the remaining read. Exact totals and aggregations
+use the original filter and time window.
 
 Other sorted or paginated log searches, including nonzero offset and collapse, scan
 the matching VictoriaLogs rows and retain up to `from + size` results or
@@ -80,9 +79,11 @@ matching total. Collapse supports a single representative per group.
 Legacy scroll uses the backend timestamp order and requires `from=0` with
 no `search_after` or `collapse`.
 
-Highlighting is limited to exact keyword `match_phrase` values in requested
-fields. Ordered, aggregated, scroll, highlighted, and integer-total requests use
-buffered search.
+Indexed `_search` can stream hits in a single JSON response when `size` meets
+`PROXY_STREAM_THRESHOLD` (default `1000`). Ordered searches, aggregations,
+scroll, highlighting and the `rest_total_hits_as_int=true` response format use
+the buffered response path. Highlighting covers exact keyword `match_phrase`
+values in requested fields. [Search response streaming settings](SETUP.md#search-response-streaming)
 
 ### ES|QL limitations
 
@@ -135,9 +136,11 @@ fields as `text` with an aggregatable `.keyword` subfield and no `ignore_above`
 threshold. A real field with the same name takes precedence over the generated
 subfield. The VictoriaLogs field list provides names, so declare types such as
 numeric and boolean when the data view needs them. `@timestamp` is still a date.
-Field discovery uses the default VictoriaLogs tenant. Use the `.keyword`
-subfield for exact matching on inferred `text` fields. Configured stream
-fields use the rules in [Stream fields](#stream-fields).
+Field discovery uses the default VictoriaLogs tenant over its full retention.
+After the default `5m` TTL, the first request that needs inferred fields
+starts a background refresh and uses the last successful list. Use the
+`.keyword` subfield for exact matching on inferred `text` fields. Configured
+stream fields use the rules in [Stream fields](#stream-fields). [Field cache settings](SETUP.md#field-discovery-cache)
 
 Keyword multi-fields derive their values from the parent scalar field. For
 example, `container.labels.sage_env.keyword` supports Discover's **Top values**
