@@ -43,6 +43,8 @@ checks.
 | `POST /_search/scroll` | **translated** | Scroll contexts expire after `PROXY_SCROLL_TTL` (default `1m`). |
 | `POST /_query`, `POST /_query/async` | **partial** | Limited ES\|QL translation returns a `{columns, values}` table. See [ES\|QL limitations](#esql-limitations). |
 
+Cancellation follows the original HTTP request. When Kibana or another caller cancels its request to the adapter, the adapter cancels the active VictoriaLogs search or aggregation through the request context. A browser-side cancellation reaches the adapter when Kibana closes the corresponding upstream request. Shared field discovery uses its own timeout. [Field discovery cache](SETUP.md#field-discovery-cache)
+
 Each `_msearch` item selects a VictoriaLogs tenant using its NDJSON header index
 and the first matching `PROXY_TENANTS` rule. When the header omits the index,
 an indexed request uses the URL index and a root request uses the default
@@ -300,6 +302,8 @@ full retention period, every source, and every tenant. [Setup](SETUP.md#stream-f
 
 The planner validates aggregations before fetching hits and groups VictoriaLogs
 queries by bucket path.
+
+For an eligible Discover `_async_search` with `size: 0`, `track_total_hits: true`, and one native `@timestamp` histogram with `min_doc_count: 1`, the adapter uses the sum of bucket counts as the exact hit total. When the request requires an exact total and the histogram can discard matching events, the adapter counts the matches separately. [Verified query trace](compatibility/TEST-SPEC-STATUS.md#перехват-victorialogs)
 
 Discover's top-level `sampler` supports leaf field statistics, including
 `terms` and `value_count` for **Top values**. A sampler with just these two

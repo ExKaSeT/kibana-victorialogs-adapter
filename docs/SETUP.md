@@ -18,7 +18,7 @@ The adapter reads environment variables at startup. Copy the example to your dep
 | `PROXY_FIELD_CACHE_TTL` | `5m` | How long a successful field list stays fresh. Use a positive duration such as `30s` or `5m`. |
 | `PROXY_FIELD_CACHE_MAX` | `1000` | Maximum discovered field names stored in the adapter cache. |
 | `PROXY_STREAM_THRESHOLD` | `1000` | Minimum requested `size` for eligible plain search responses to stream to the client. `0` disables response streaming. |
-| `PROXY_STREAM_FIELDS` | Unset | Comma-separated names of fields already stored as matching VictoriaLogs stream labels. Alters the inferred type and enables selectors for eligible exact filters. |
+| `PROXY_STREAM_FIELDS` | Unset | Comma-separated names of existing VictoriaLogs stream labels. Exposes discovered fields as `keyword` and enables selectors for eligible exact filters. [Enable stream fields](#stream-fields) |
 | `PROXY_TENANTS` | Unset | Optional index-pattern to tenant rules |
 
 If you also set a Docker memory limit, leave headroom above `GOMEMLIMIT` for memory outside the Go runtime.
@@ -39,10 +39,17 @@ After `PROXY_FIELD_CACHE_TTL` expires, the next request starts a background refr
 
 ### Stream fields
 
-Enable stream-field matching when the configured fields already appear with the same values in `_stream` for every matching record across the full retention period, all sources, and all tenants served by the adapter. The adapter reads the list at startup. It trims surrounding whitespace, deduplicates entries, and accepts dotted names. Empty entries, patterns, and reserved names fail startup.
+Set `PROXY_STREAM_FIELDS` in the adapter container. Enable it when the configured fields already appear with the same values in `_stream` for every matching record across the full retention period, all sources, and all tenants served by the adapter. The adapter reads the list at startup, trims whitespace, deduplicates entries, and accepts dotted names. An unset or blank list disables the feature. Empty entries inside a nonempty list, patterns, and reserved names fail startup.
 
 ```dotenv
 PROXY_STREAM_FIELDS=container.labels.sage_env,app,container.name,host.name
+```
+
+If you supply this value through a Compose interpolation file such as `docker compose --env-file kibana/.env`, add the mapping under the adapter service's `environment` block.
+
+```yaml
+environment:
+  PROXY_STREAM_FIELDS: "${PROXY_STREAM_FIELDS:-}"
 ```
 
 For example, use the same list in the `query` section of your Vector Elasticsearch sink when ingesting into VictoriaLogs. [Vector sink configuration](https://docs.victoriametrics.com/victorialogs/data-ingestion/vector/#elasticsearch)

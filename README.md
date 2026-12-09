@@ -10,13 +10,13 @@ A Go service that lets Kibana query VictoriaLogs. It translates the Elasticsearc
 | Elasticsearch | **8.19.25** | Reference backend for comparison |
 | VictoriaLogs | **v1.54.0** | Log backend behind the adapter |
 
-The adapter advertises Elasticsearch 8.19.25 by default. The squashed revision `a7a1bb8` has the same build and test inputs as the clean `1c6c910` snapshot used for the control run, including saved-object restart checks. See the [comparison images](docker/docker-compose.compatibility.yml) and [control run results](docs/compatibility/TEST-SPEC-STATUS.md).
+The adapter advertises Elasticsearch 8.19.25 by default. The latest control run covers Classic Discover with KQL, saved-search Dashboard panels and saved-object persistence after backend replacement. The results record the tested build and the equivalent published revision. [Comparison images](docker/docker-compose.compatibility.yml) · [Control run results](docs/compatibility/TEST-SPEC-STATUS.md#контрольная-точка-9-декабря-2026-года)
 
 ## Compatibility
 
 | Area | Verified behavior and limits |
 |---|---|
-| Classic Discover with KQL | Data views, KQL, visual filters, Top values, time windows, histograms, sorting, local pagination and server-side **Load more**. With `PROXY_STREAM_FIELDS`, eligible exact filters use VictoriaLogs stream selectors. Explicit empty strings require ingest metadata when VictoriaLogs drops the field. |
+| Classic Discover with KQL | Data views, KQL, visual filters, Top values, time windows, histograms, `@timestamp` sorting in both directions, local pagination and server-side **Load more**. Hit requests that require unsupported sorting, offset or collapse return HTTP 400. [Search behavior](docs/API.md#search-apis) |
 | Dashboards and Lens | The tested scenarios cover opening and reopening saved-search panels, filtering, empty panels, **Open in Discover**, editing treemap and pie, and panel-local time ranges. Aggregation support varies by operation and nesting. |
 | Saved objects | A restart using the same bbolt volume preserves the tested dashboard, search, and data view. Upgrades from older Kibana versions need separate validation. |
 | Tenants | A single VictoriaLogs endpoint can serve several logical tenants selected by configured index patterns. Separate searches and per-item `_msearch` routing were verified. Enforce access to tenant routes at the ingress. |
@@ -58,7 +58,12 @@ In Kibana, create a data view such as `logs*` with time field `@timestamp`, then
 
 The adapter image runs as UID/GID `1001:1001` and opens `/data/savedobjects.db`. Reuse the same volume when replacing the container. For an existing database or a bind mount, see [Setup](docs/SETUP.md#persistent-storage).
 
-Field discovery refreshes in the background on the first request after `PROXY_FIELD_CACHE_TTL` expires (default `5m`). Enable `PROXY_STREAM_FIELDS` for fields that already match labels in VictoriaLogs. These settings and the optional response streaming threshold are listed in the [environment example](.env.example) and [configuration reference](docs/SETUP.md#configuration).
+## Optional configuration
+
+- **`PROXY_STREAM_FIELDS`** enables stream selectors for eligible exact filters on existing VictoriaLogs stream labels. A typical value is `container.labels.sage_env,app,container.name,host.name`. Enable it after checking that those labels also match in retained historical logs. [Enable stream fields](docs/SETUP.md#stream-fields) · [Supported filters](docs/API.md#stream-fields)
+- **`PROXY_FIELD_CACHE_TTL`** defaults to `5m`. The first request after expiry starts a background refresh and uses the previous field list. [Field discovery cache](docs/SETUP.md#field-discovery-cache)
+
+See the [environment example](.env.example) and [full configuration reference](docs/SETUP.md#configuration) for the other settings, including tenant routing and HTTP response streaming.
 
 ## Reference
 
