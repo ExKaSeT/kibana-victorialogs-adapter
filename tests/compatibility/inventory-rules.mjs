@@ -58,7 +58,7 @@ const exactRules = [{
   requirement: 'PG1',
   analogue: 'P0-ES-PAGE',
   expectations: pagination,
-  reason: 'Exact search_after fixture, four pages, total, lengths, IDs and sort tuples in search-after.mjs.',
+  reason: 'Exact reference search_after fixture, four pages, total, lengths, IDs and sort tuples in search-after.mjs. The adapter rejects the age/id sort.',
 }, {
   file: `${core}/msearch/10_basic.yml`,
   name: 'Basic multi-search',

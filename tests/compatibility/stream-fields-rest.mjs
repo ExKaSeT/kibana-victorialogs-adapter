@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ndjson, rawRequest, request, seedElasticsearch, waitUntil } from './fixture.mjs';
+import { observeUnsupportedLogPage } from './rest-case.mjs';
 import { measureStreamFields } from './stream-fields-measure.mjs';
 import { trafficRequests } from './vl-traffic.mjs';
 
@@ -95,6 +96,15 @@ async function measured(action) {
   return { response, requests };
 }
 
+async function rejectedPage(body, reason) {
+  const before = (await trafficRequests(traffic)).length;
+  const response = await rawRequest(adapter, `/${index}/_search`, { method: 'POST', body });
+  const rejection = observeUnsupportedLogPage(response, reason);
+  const requests = (await trafficRequests(traffic)).slice(before).filter(({ path }) => path === '/select/logsql/query');
+  assert.deepEqual(requests, [], response.text);
+  return { body, rejection, requests };
+}
+
 function checkHits(response, ids, total = ids.length) {
   const actual = observe(response);
   assert.deepEqual(actual.ids.toSorted(), ids.toSorted());
@@ -166,10 +176,8 @@ async function checkPages() {
   }
   const query = filter([selected]);
   const sort = [{ '@timestamp': 'asc' }];
-  const offset = await measured(() => load({ size: 2, from: 1, track_total_hits: true, query, sort }));
-  checkHits(offset.response, ['k-tie-1', 'k-tie-2'], 4);
-  const collapse = await measured(() => load({ size: 10, collapse: { field: 'group' }, query, sort }));
-  assert.deepEqual(observe(collapse.response), { ids: ['k-early', 'k-tie-2'], total: { value: 4, relation: 'eq' } });
+  const offset = await rejectedPage({ size: 2, from: 1, track_total_hits: true, query, sort }, /\bfrom\b/);
+  const collapse = await rejectedPage({ size: 10, collapse: { field: 'group' }, query, sort }, /Collapse by "group"/);
   return { pages, offset, collapse };
 }
 

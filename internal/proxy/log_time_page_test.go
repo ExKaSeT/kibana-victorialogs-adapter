@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"example.com/kibana-victorialogs-adapter/internal/query"
+	"example.com/kibana-victorialogs-adapter/internal/response"
 )
 
 func TestDiscoverTimePageBoundsVictoriaLogsHits(t *testing.T) {
@@ -90,20 +91,36 @@ func checkDiscoverMillisecondTies(t *testing.T, desc bool) {
 		{field: "_doc", desc: desc},
 	}}
 	seen := map[string]bool{}
+	body, err := vl.Query(context.Background(), "*", window.Start, window.End, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []response.ESHit
+	err = response.ScanHits(body, "logs", func(hit response.ESHit) error {
+		rows = append(rows, hit)
+		return nil
+	})
+	body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for {
-		want, err := p.fetchPage(context.Background(), "*", window, page, "logs")
+		want, _, err := orderLogHits(page, scanLogTestHits(rows))
 		if err != nil {
 			t.Fatal(err)
 		}
-		selection, ok := discoverTimePage(page)
-		if !ok {
-			t.Fatal("expected native selection")
+		selection, err := discoverTimePage(page)
+		if err != nil {
+			t.Fatal(err)
 		}
 		got, err := p.fetchDiscoverTimePage(context.Background(), "*", window, page, "logs", selection)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantJSON, _ := json.Marshal(want.Hits.Hits)
+		if want == nil {
+			want = []response.ESHit{}
+		}
+		wantJSON, _ := json.Marshal(want)
 		gotJSON, _ := json.Marshal(got.Hits.Hits)
 		if string(gotJSON) != string(wantJSON) {
 			t.Fatalf("page = %s, want %s", gotJSON, wantJSON)

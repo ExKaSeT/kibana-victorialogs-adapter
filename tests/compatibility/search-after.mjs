@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { rawRequest } from './fixture.mjs';
+import { observeUnsupportedLogPage, unsupportedLogPage } from './rest-case.mjs';
 
 export const searchAfterSource = {
   sha: '104cb8651ae63460f8147c582dcdbf5c38451712',
@@ -171,19 +173,26 @@ async function checkSetup(phase, seed, base) {
 
 async function checkSearch(phase, base) {
   const requests = searchRequests();
+  const expectedPages = phase === 'baseline' ? expectations : pages.map(() => unsupportedLogPage);
   const actual = [];
   for (const request of requests) {
     try {
-      actual.push(await observePage(base, request));
+      if (phase === 'baseline') {
+        actual.push(await observePage(base, request));
+      } else {
+        const { method, path, body } = request;
+        const response = await rawRequest(base, path, { method, body });
+        actual.push(observeUnsupportedLogPage(response, /Sorting by "age"/));
+      }
     } catch (error) {
       actual.push({ error: error.message, response: error.response });
     }
   }
-  const diff = expectations.flatMap((expected, index) =>
+  const diff = expectedPages.flatMap((expected, index) =>
     isDeepStrictEqual(actual[index], expected) ? [] : [{ page: index + 1, expected, actual: actual[index] }]);
   if (diff.length) {
     throw Object.assign(new Error(`P0-ES-PAGE ${phase}: ${diff.length} of ${pages.length} pages differ`), {
-      details: { phase, kind: 'assertion', requests, expected: expectations, actual, diff },
+      details: { phase, kind: 'assertion', requests, expected: expectedPages, actual, diff },
     });
   }
   return actual;

@@ -44,7 +44,17 @@ Use `rest` for the shared REST cases or `case <ID>` for one case. `starter` cove
 
 Pass each override with another `-f` argument, using the same project and override list for startup, test and teardown. The traffic override is `docker/docker-compose.compatibility-traffic.yml`.
 
-The default field-cache TTL is `5m`. Fixtures that upload fields after a cache warmup can time out before the next refresh. To test those fixtures with a shorter TTL, write this override under `var/` and add it as the final `-f` argument in a fresh test project. Report both the original outcome and the override result when retrying a failure.
+### Field-cache TTL for tests
+
+Use the default field-cache TTL of `5m` for the first `pr` and `starter` runs. Fixtures that ingest new fields after the cache warms can time out while waiting for `_field_caps` to see them. The 9 December 2026 control run confirmed the following settings. [Control run results](TEST-SPEC-STATUS.md#контрольная-точка-9-декабря-2026-года)
+
+| Cases | TTL and when to use it |
+|---|---|
+| `DISC-SIDEBAR-INFERRED-MULTI-FIELD` | Use `1s` from the first run in a fresh project. Keep the traffic override. |
+| `DISC-KQL-BASIC`, `DISC-KQL-EXISTS`, `DISC-FILTER-EDITOR-MESSAGES`, `DISC-STREAM-FIELDS` | Use `1s` in fresh projects for targeted runs or to repeat a default-TTL `_field_caps` setup failure. Keep the stream-fields and traffic overrides for `DISC-STREAM-FIELDS`. |
+| `P1-DASH-SEARCH-BY-VALUE` | Use `5m`, including a fresh-project retry of a UI timeout. |
+
+Save the short-TTL override as `var/field-cache-test.compose.yml` and pass it as the final `-f` argument for both the test and teardown. Record the TTL for each run and retain the original result when retrying a failure.
 
 ```yaml
 services:

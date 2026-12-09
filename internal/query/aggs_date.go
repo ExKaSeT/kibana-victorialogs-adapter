@@ -22,6 +22,25 @@ type DateHistogram struct {
 	epochLabel  bool
 }
 
+// CountsAllHits reports whether a single root histogram's visible counts can
+// supply the hit total. Native _time grouping gives each log one bucket, and
+// min_doc_count: 1 keeps every non-empty bucket.
+func (s AggSpec) CountsAllHits() bool {
+	settings := s.DateHistogram
+	if s.Kind != aggKindDateHistogram || s.Field != "@timestamp" || len(s.SubAggs) != 0 ||
+		settings == nil || settings.Field != "_time" || settings.RawGrouping || s.Raw["min_doc_count"] != float64(1) {
+		return false
+	}
+	for key := range s.Raw {
+		switch key {
+		case "field", "fixed_interval", "calendar_interval", "time_zone", "min_doc_count", "format":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (p *aggPlanner) dateHistogramGroup(s *AggSpec) (string, error) {
 	settings, err := parseDateHistogram(*s)
 	if err != nil {

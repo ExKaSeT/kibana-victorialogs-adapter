@@ -185,6 +185,14 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 		p.logUnsupported(r, err)
 		return searchOutcome{status: http.StatusBadRequest, msg: err.Error(), typ: typ}
 	}
+	ordered := page.size > 0 && page.requiresOrdering()
+	var selection logTimePage
+	if ordered {
+		selection, err = discoverTimePage(page)
+		if err != nil {
+			return searchOutcome{status: http.StatusBadRequest, msg: err.Error(), typ: unsupportedFeatureType}
+		}
+	}
 	if noMatches {
 		if len(specs) == 0 {
 			return searchOutcome{resp: emptySearchResponse(), status: http.StatusOK}
@@ -214,20 +222,21 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 		return searchOutcome{status: http.StatusBadRequest, msg: err.Error(), typ: typ}
 	}
 
-	// Hits are capped at the ES "size" so VL only serializes one page; the true
-	// matching total is recovered via a separate count query. Aggregations run on
-	// the same (filtered) logsql so buckets respect the query.
+	track := totalHitsSetting(body)
+	countFromHistogram := track == true && page.size == 0 && strings.HasSuffix(r.URL.Path, "/_async_search") &&
+		!query.HasPipeline(logsql) && len(queries) == 1 && len(annotated) == 1 && annotated[0].CountsAllHits()
+	// Hits are capped at the ES "size". The exact total needs a separate count
+	// when neither the page fetch nor the histogram accounts for every match.
 	resp := emptySearchResponse()
 	if !noMatches {
-		trackTotal := trackTotalHits(body)
-		selection, native := discoverTimePage(page)
-		if native {
+		trackTotal := track != false
+		if ordered {
 			resp, err = p.fetchDiscoverTimePage(r.Context(), logsql, tr, page, index, selection)
 			if err == nil && trackTotal {
 				resp.Hits.Total.Value, err = p.fetchTotalCount(r.Context(), logsql, tr)
 			}
 		} else {
-			resp, err = p.fetchPage(r.Context(), logsql, tr, page, index)
+			resp, err = p.fetchHits(r.Context(), logsql, tr, page.size, index)
 		}
 		if err != nil {
 			p.incBackendErrors(backendVL)
@@ -235,7 +244,7 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 		}
 		applyHighlights(resp.Hits.Hits, body)
 		if trackTotal {
-			if !page.requiresOrdering() || page.size == 0 {
+			if !countFromHistogram && !ordered {
 				resp.Hits.Total = response.ESTotal{Value: p.totalCount(r.Context(), logsql, tr), Relation: "eq"}
 			}
 		} else {
@@ -251,25 +260,14 @@ func (p *Proxy) executeSearch(r *http.Request, body []byte, index string) search
 		}
 		p.attachNestedTopHits(r, resp.Aggs, annotated, logsql, tr, index, aliases)
 	}
+	if countFromHistogram && !noMatches {
+		total, ok := histogramHitTotal(resp.Aggs[annotated[0].Name])
+		if !ok {
+			total = p.totalCount(r.Context(), logsql, tr)
+		}
+		resp.Hits.Total.Value = total
+	}
 	return searchOutcome{resp: resp, logsql: logsql, tr: tr, status: http.StatusOK}
-}
-
-func (p *Proxy) fetchPage(ctx context.Context, logsql string, tr query.TimeRange, page logPage, index string) (*response.ESSearchResponse, error) {
-	if page.size == 0 || !page.requiresOrdering() {
-		return p.fetchHits(ctx, logsql, tr, page.size, index)
-	}
-	body, err := p.vl.Query(ctx, logsql, tr.Start, tr.End, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer body.Close()
-	hits, total, err := orderLogHits(page, func(visit func(response.ESHit) error) error {
-		return response.ScanHits(body, index, visit)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return logPageResponse(hits, total), nil
 }
 
 func logPageResponse(hits []response.ESHit, total int) *response.ESSearchResponse {
@@ -300,16 +298,17 @@ func (p *Proxy) fetchHits(ctx context.Context, logsql string, tr query.TimeRange
 // by default; only an explicit "track_total_hits": false opts out (and skips the
 // count query). Numeric caps are treated as "track".
 func trackTotalHits(body []byte) bool {
+	return totalHitsSetting(body) != false
+}
+
+func totalHitsSetting(body []byte) any {
 	var v struct {
 		Track any `json:"track_total_hits"`
 	}
 	if json.Unmarshal(body, &v) != nil {
-		return true
+		return nil
 	}
-	if b, ok := v.Track.(bool); ok {
-		return b
-	}
-	return true
+	return v.Track
 }
 
 // totalCount runs a VL `| stats count()` pipeline over the same query window and

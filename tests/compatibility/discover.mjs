@@ -172,6 +172,17 @@ export function documentQueries(searches) {
     .map(({ request }) => request.params.body.query);
 }
 
+export async function readUnsupportedSortError(page, errors, field) {
+  const reason = `Sorting by "${field}" is unsupported for log searches. Use the @timestamp sort in Discover.`;
+  assert.ok(errors.some((error) => {
+    const body = JSON.stringify(error);
+    return body.includes('unsupported_feature') && body.includes(JSON.stringify(reason).slice(1, -1));
+  }), JSON.stringify(errors));
+  const visible = page.getByText(reason).filter({ visible: true }).first();
+  await visible.waitFor({ timeout: 15_000 });
+  return visible.innerText();
+}
+
 function assertClauses(queries, expected = []) {
   const clauses = queries.flatMap(collectClauses);
   for (const clause of expected) {

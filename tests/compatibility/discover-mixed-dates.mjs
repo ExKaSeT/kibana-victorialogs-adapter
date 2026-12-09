@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { discoverURL, readResults, recordSearches, waitForResults } from './discover.mjs';
+import { discoverURL, readResults, readUnsupportedSortError, recordSearches, waitForResults } from './discover.mjs';
 import { defineLogMappings, request, seedElasticsearch, seedVictoriaLogs, waitUntil } from './fixture.mjs';
 
 const tag = 'compat-mixed-dates';
@@ -55,7 +55,7 @@ export async function prepareMixedDates(backend, kibana, victorialogs, fixture) 
   return { timestamp: fieldCaps };
 }
 
-export async function discoverMixedDates({ context, kibana, fixture, fieldCaps }) {
+export async function discoverMixedDates({ context, kibana, fixture, fieldCaps, stand }) {
   const page = await context.newPage();
   const searches = recordSearches(page);
   const url = discoverURL(kibana, fixture, { timeField: 'timestamp', columns: ['event_id', 'timestamp'] });
@@ -63,6 +63,17 @@ export async function discoverMixedDates({ context, kibana, fixture, fieldCaps }
   try {
     await page.setViewportSize({ width: 1200, height: 900 });
     await page.goto(url, { waitUntil: 'domcontentloaded' });
+    if (stand === 'candidate') {
+      const errors = await waitUntil('custom time field sort is rejected', 15_000, () => {
+        const rejected = searches.filter(({ body }) => body?.batch?.some(({ request }) =>
+          request?.params?.body?.sort?.some((item) => item.timestamp)));
+        const reasons = rejected.flatMap(({ errors }) => errors ?? []);
+        assert.ok(reasons.length, 'expected a rejected document search sorted by timestamp');
+        return reasons;
+      });
+      evidence.visibleError = await readUnsupportedSortError(page, errors, 'timestamp');
+      return evidence;
+    }
     evidence.results = await waitForResults(page, { total: 4, ids: documents.map(([id]) => id) }, 'mixed dates', searches, 0);
     const cells = page.locator('[data-test-subj~="docTable"] [data-grid-visible-row-index] [data-gridcell-column-id="timestamp"] [data-datagrid-cellcontent]');
     await waitUntil('nine fractional digits in the Discover grid', 10_000, async () => {

@@ -92,6 +92,8 @@ For Kibana running on the Docker host, set `elasticsearch.hosts: ["http://127.0.
 
 In Stack Management, create a data view for your log index pattern and select `@timestamp`. Open Discover in the data-view mode, select KQL, and choose a time range containing ingested logs. The adapter exposes VictoriaLogs `_time` as `@timestamp`. If rows are missing, check the time range, tenant rules, and backend connectivity.
 
+Keep the document table sorted by `@timestamp` using **New–Old** or **Old–New**. Discover sends the `_doc` tie-breaker and uses `search_after` for **Load more** in both directions. Sorting the table by another column returns an error naming the field. Restore the `@timestamp` sort to show the rows again. [Supported search options](API.md#search-apis)
+
 Use a logical mapping when KQL or Lens needs explicit types such as `date`, `long`, or `double`. Dynamic field discovery primarily reports field names with fallback types. When you need to distinguish an explicit empty string from a missing field, include the reserved `_kvl_empty_fields` metadata at ingestion. See the [API reference](API.md) for mapping and ingest examples.
 
 For network access across a trust boundary, configure TLS and authorization on the reverse proxy, including access to the backup endpoint. See [Security](../SECURITY.md).

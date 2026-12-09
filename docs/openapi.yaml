@@ -74,10 +74,10 @@ paths:
         Query DSL translated per docs/API.md (match family, terms,
         bool, range, wrappers, etc.); unsupported query types return 400
         unsupported_feature. Aggregations use grouped VictoriaLogs stats queries.
-        Supports scalar sort keys, from, size, search_after, and scalar collapse.
+        Supports size and bounded paging by @timestamp followed by _doc with search_after.
+        Unsupported hit sorts, nonzero offsets, and collapse return HTTP 400.
         from + size is limited to 10000. A cursor requires from=0 and one value
-        per sort key. Collapse returns one hit per group. Plain hit requests may
-        stream at PROXY_STREAM_THRESHOLD.
+        per sort key. Plain hit requests may stream at PROXY_STREAM_THRESHOLD.
       parameters:
         - $ref: '#/components/parameters/Index'
       requestBody:

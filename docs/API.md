@@ -34,7 +34,7 @@ checks.
 
 | Method & path | Support | Notes |
 |---|---|---|
-| `POST /{index}/_search` | **translated** | Query DSL → LogsQL. Supports sort tuples, `from`/`size`, `search_after`, and collapse on scalar fields. Plain hit requests can stream. |
+| `POST /{index}/_search` | **translated** | Query DSL → LogsQL. Supports bounded pages ordered by `@timestamp` and `_doc` with `search_after`. Plain hit requests can stream. |
 | `POST /_search` | **savedobjects** | Root search is a saved-object PIT search (no VL call). |
 | `POST /_msearch`, `POST /{index}/_msearch` | **translated** | NDJSON header/body pairs. Each pair reuses the indexed search execution path and yields an independent result in `{"responses":[...]}`. |
 | `POST /{index}/_async_search` | **translated** | Executed synchronously and returned in the `_async_search` envelope (`is_running=false`). |
@@ -65,17 +65,20 @@ nanosecond precision for `date_nanos`. On `search_after`, it reads the cursor's
 timestamp group and limits the remaining read. Exact totals and aggregations
 use the original filter and time window.
 
-Other sorted or paginated log searches, including nonzero offset and collapse, scan
-the matching VictoriaLogs rows and retain up to `from + size` results or
-collapse group representatives. A sort can use several scalar keys, each with
-its own direction. Date sorts use the
-logical index mapping and return epoch milliseconds for `date` and epoch
-nanoseconds for `date_nanos` by default. `_doc` uses a stable numeric surrogate
-derived from the hit identity. Pass a returned tuple back unchanged as
-`search_after` with `from=0`. The adapter limits `from + size` to 10,000.
-With collapse and `search_after`, sort only on the collapse field. Collapse selects the
-first hit in each group under the requested sort and retains the uncollapsed
-matching total. Collapse supports a single representative per group.
+Date sorts use the logical index mapping and default to epoch milliseconds for
+`date` and epoch nanoseconds for `date_nanos`. The time sort supports the default
+format and `strict_date_optional_time_nanos`. `date` also accepts
+`strict_date_optional_time`. `_doc` uses a stable numeric key derived from the
+hit identity. Pass the returned sort tuple unchanged as `search_after` with
+`from=0`. The adapter limits `from + size` to 10,000.
+
+For requests fetching hits (`size > 0`), a nonzero `from`, `collapse`, other
+sort fields, and time sort options outside the bounded paging path return HTTP
+400 with `unsupported_feature` and the reason. The adapter rejects these requests
+before it reads documents, counts matches, or fetches aggregations from VictoriaLogs.
+The same contract applies to `_async_search`. In `_msearch`, the error appears
+in the affected item. Unsorted requests use `size` to limit the backend page.
+Aggregation-only requests (`size: 0`) still follow the aggregation and count path.
 Legacy scroll uses the backend timestamp order and requires `from=0` with
 no `search_after` or `collapse`.
 
@@ -359,6 +362,7 @@ All errors are ES-shaped JSON bodies:
 | Category | HTTP | `error.type` | When |
 |---|---|---|---|
 | Unsupported feature | 400 | `unsupported_feature` | The adapter has no translation for the ES query or aggregation. The WARN log records `kind` (`query` / `aggregation` / `pipeline-agg`), `feature`, and `reason`. The error increments `kibana_proxy_translation_errors_total{error_type="unsupported"}`. |
+| Unsupported log page | 400 | `unsupported_feature` | The requested hit ordering, offset, or collapse cannot use bounded timestamp paging. |
 | Parse / malformed body | 400 | `status_exception` | JSON or NDJSON body failed to parse. Counted as `kibana_proxy_translation_errors_total{error_type="parse"}`. |
 | Invalid search window or cursor | 400 | `illegal_argument_exception` | Invalid `from`, `size`, or `search_after`. |
 | Invalid mapped field value | 400 | Type-specific, e.g. `number_format_exception` | The query value does not match the declared field type. |

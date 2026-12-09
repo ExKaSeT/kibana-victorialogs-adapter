@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { addLibraryPanel, readIDs } from './dashboard.mjs';
-import { discoverURL, readResults, recordSearches, waitForResults } from './discover.mjs';
+import { discoverURL, readResults, readUnsupportedSortError, recordSearches, waitForResults } from './discover.mjs';
 import { waitUntil } from './fixture.mjs';
 import { describeBatchedSearch } from './kibana-search.mjs';
 import { trafficRequests } from './vl-traffic.mjs';
@@ -265,6 +265,66 @@ function recordSampleHits(page) {
 
 export function discoverLoadMoreOldNew(options) {
   return discoverLoadMore(options, 'asc');
+}
+
+export async function discoverUnsupportedSort({ context, kibana, fixture, stand, victoriaTraffic }) {
+  const page = await context.newPage();
+  const searches = recordSearches(page);
+  const url = discoverURL(kibana, fixture, { kql: `fixture: ${fixture.tag}` });
+  const evidence = { url, searches, stage: 'initial timestamp sort' };
+  const ids = fixture.events.map(({ event_id }) => event_id);
+  const descending = { total: ids.length, ids: ids.toReversed().slice(0, rowsPerPage) };
+  let restoreSettings;
+  try {
+    restoreSettings = await setDiscoverSettings(context, kibana, gridSettings(fixture));
+    await page.setViewportSize({ width: 1200, height: 1600 });
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    evidence.initial = await waitForResults(page, descending, 'initial timestamp sort', searches, 0);
+
+    evidence.stage = 'click event_id and Sort A-Z';
+    const firstSearch = searches.length;
+    const firstTraffic = victoriaTraffic ? (await trafficRequests(victoriaTraffic)).length : 0;
+    await subject(page, 'dataGridHeaderCell-event_id').hover();
+    await subject(page, 'dataGridHeaderCellActionButton-event_id').click();
+    await page.getByRole('button', { name: 'Sort A-Z', exact: true }).click();
+    const sortedSearch = await waitUntil('document request for event_id sort', 15_000, () => {
+      const sorted = searches.slice(firstSearch).find((search) => search.completed &&
+        documentRequests(search, 'fetch documents').some(({ sort }) => sort.some((item) => item.event_id?.order === 'asc')));
+      assert.ok(sorted, 'expected a completed document request with event_id ascending');
+      return sorted;
+    });
+    evidence.sortRequest = documentRequests(sortedSearch, 'fetch documents')[0];
+    if (stand === 'candidate') {
+      evidence.visibleError = await readUnsupportedSortError(page, sortedSearch.errors, 'event_id');
+      if (victoriaTraffic) {
+        const traffic = pageTraffic(await trafficRequests(victoriaTraffic), firstTraffic);
+        evidence.rejectedSortTraffic = traffic;
+        assert.deepEqual(traffic.documents, [], 'rejected sort must not fetch documents');
+      }
+    } else {
+      const firstField = Object.keys(evidence.sortRequest.sort[0])[0];
+      const expected = firstField === 'event_id' ? { total: ids.length, ids: ids.slice(0, rowsPerPage) } : descending;
+      evidence.sorted = await waitForResults(page, expected, 'reference event_id sort', searches, firstSearch);
+    }
+
+    evidence.stage = 'restore the timestamp-sorted Discover URL';
+    const firstRestoredSearch = searches.length;
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    evidence.restored = await waitForResults(page, descending, 'restored timestamp sort', searches, firstRestoredSearch,
+      { requireCompletedSearch: true });
+    const restoredDocument = searches.slice(firstRestoredSearch).flatMap((search) => documentRequests(search, 'fetch documents'))[0];
+    assert.ok(restoredDocument, 'expected a document search after restoring timestamp sort');
+    checkDocumentRequest(restoredDocument, fixture);
+    return evidence;
+  } catch (error) {
+    evidence.actual = await readResults(page).catch(() => null);
+    evidence.currentURL = page.url();
+    error.evidence = evidence;
+    throw error;
+  } finally {
+    await page.close();
+    await restoreSettings?.();
+  }
 }
 
 export async function discoverLoadMore({

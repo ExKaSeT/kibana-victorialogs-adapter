@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { rawRequest, waitUntil } from './fixture.mjs';
 import { discoverPage, nativeQuery, ordinaryFixture, preparePageFixture, tiedFixture } from './discover-page-perf-fixture.mjs';
+import { observeUnsupportedLogPage } from './rest-case.mjs';
 import { trafficRequests } from './vl-traffic.mjs';
 
 const traffic = process.env.COMPAT_VL_TRAFFIC_URL ?? 'http://vl-traffic:8080';
@@ -19,8 +20,9 @@ const maxPageRows = 2 * (pageSize + 1);
 const exactCount = (record) => /\|\s*stats\s+count\(\)/i.test(record.query ?? '');
 const seconds = Date.parse('2026-01-02T00:00:00Z');
 
-async function search(lane, fixture, body) {
+async function search(lane, fixture, body, unsupported) {
   const result = await rawRequest(adapters[lane], `/${fixture.tag}/_search`, { method: 'POST', body });
+  if (unsupported) return observeUnsupportedLogPage(result, unsupported);
   assert.ok(result.ok, `${lane} HTTP ${result.status}: ${result.text}`);
   const { hits, aggregations } = JSON.parse(result.text);
   return { hits: hits.hits.map(({ _id, sort }) => ({ id: _id, sort })), total: hits.total, aggregations };
@@ -184,6 +186,7 @@ async function walkPages(lane, fixture) {
 }
 
 async function verifyContracts(ties, ordinary, report) {
+  const unsupported = { offset: /\bfrom\b/, collapse: /Collapse by "group"/ };
   const expectedHistogram = new Map();
   for (const event of ordinary.events) {
     const key = seconds + Math.floor((Date.parse(event._time) - seconds) / 10_000) * 10_000;
@@ -205,7 +208,9 @@ async function verifyContracts(ties, ordinary, report) {
     };
     for (const [name, request] of Object.entries(cases)) {
       const fixture = ['count', 'noCount', 'countPage', 'histogram'].includes(name) ? ordinary : ties;
-      evidence[name] = await measure(lane, () => search(lane, fixture, request));
+      const reason = lane === 'candidate' ? unsupported[name] : undefined;
+      evidence[name] = await measure(lane, () => search(lane, fixture, request, reason));
+      if (reason) assert.ok(evidence[name].requests.every(({ path }) => path !== '/select/logsql/query'), name);
     }
     const after = evidence.countPage.response.hits.at(-1)?.sort;
     assert.ok(after, `${lane} exact-total page has no cursor`);
@@ -227,8 +232,8 @@ async function verifyContracts(ties, ordinary, report) {
     assert.deepEqual(buckets.map(({ key, doc_count }) => [key, doc_count]), [...expectedHistogram]);
   }
   if (!baselineOnly) {
-    for (const name of ['ascending', 'offset', 'collapse', 'count', 'noCount', 'countPage', 'countAfter', 'histogram']) {
-      assert.deepEqual(report.candidate[name].response, report.baseline[name].response, `${name} fallback contract`);
+    for (const name of ['ascending', 'count', 'noCount', 'countPage', 'countAfter', 'histogram']) {
+      assert.deepEqual(report.candidate[name].response, report.baseline[name].response, `${name} contract`);
     }
     assert.deepEqual(report.candidate.ties.map(({ after, response }) => ({ after, response })),
       report.baseline.ties.map(({ after, response }) => ({ after, response })), 'tie pages compared with old adapter');

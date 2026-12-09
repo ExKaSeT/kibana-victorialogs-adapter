@@ -227,19 +227,19 @@ ${streamFieldsCompose} run -T --build --rm checks case DISC-STREAM-FIELDS`,
     load: async () => (await import('./discover-time.mjs')).discoverRelativeTime,
   },
   'DISC-SORT-MIXED-DATES': {
-    requirement: 'Show all four mixed date/date_nanos rows in descending timestamp order with nine fractional digits.',
+    requirement: 'Elasticsearch displays all four mixed-date rows with nine fractional digits. The adapter reports that sorting by the custom timestamp field is unsupported.',
     source: {
       sha: kibanaSource,
       file: 'src/platform/test/functional/apps/discover/group1/_date_nanos_mixed.ts',
       variant: 'ported',
-      note: 'Preserves the upstream UTC time range, four timestamps, mappings, and expected displayed fractions. The port prefixes index names and adds event IDs to the grid.',
+      note: 'The Elasticsearch assertion preserves the upstream UTC range, ordered IDs and displayed fractions. The adapter registers the same field mappings and explicitly rejects the custom sort.',
     },
     dataset: mixedDateFixture,
     prepare: prepareMixedDates,
     load: async () => discoverMixedDates,
   },
   'ES-SORT-DATE-NANOS': {
-    requirement: 'Preserve ascending and descending date_nanos sort values and the secondary sort key for equal timestamps.',
+    requirement: 'Check the reference date_nanos sort values and tie breaking. The adapter rejects sorting log hits by a custom date field.',
     source: dateNanosSource,
     rest: dateNanosSort,
   },
@@ -335,6 +335,17 @@ ${streamFieldsCompose} run -T --build --rm checks case DISC-STREAM-FIELDS`,
     dataset: gridFixture,
     load: async () => (await import('./discover-grid.mjs')).discoverLoadMoreOldNew,
   },
+  'DISC-GRID-UNSUPPORTED-SORT': {
+    requirement: 'Reject sorting logs by another column in Discover and restore timestamp-sorted results.',
+    source: {
+      sha: kibanaSource,
+      file: 'src/platform/test/functional/apps/discover/group3/_request_counts.ts',
+      variant: 'adapter-specific',
+      note: 'Elasticsearch accepts the clicked column sort. The adapter displays the unsupported-feature reason and recovers when the timestamp sort is restored.',
+    },
+    dataset: gridFixture,
+    load: async () => (await import('./discover-grid.mjs')).discoverUnsupportedSort,
+  },
   'CLASSIC-HISTOGRAM': {
     requirement: 'Classic Discover combines KQL, timestamp sorting and local paging after clicking a populated histogram bucket.',
     source: {
@@ -374,12 +385,12 @@ ${streamFieldsCompose} run -T --build --rm checks case DISC-STREAM-FIELDS`,
   'DISC-KQL-METADATA': classicKqlMetadata,
   'DISC-KQL-NESTED': classicKqlNested,
   'ES-PAGINATION-EXTENDED': {
-    requirement: 'Verify offset, collapse, offset errors and exact numeric and formatted date cursors through exhaustion.',
+    requirement: 'Check reference offset, collapse and date cursors. The adapter rejects these log pages and preserves invalid offset errors.',
     source: paginationSource,
     rest: paginationREST,
   },
   'P0-ES-PAGE': {
-    requirement: 'Preserve totals, search_after page lengths, IDs, indices and sort values.',
+    requirement: 'Check reference totals, page lengths, IDs, indices and sort values. The adapter rejects log pages sorted by age and id.',
     source: searchAfterSource,
     rest: searchAfter,
   },
@@ -496,6 +507,7 @@ async function runUI(browser, run, caseID, name, stand, ready, dataset) {
     await context.tracing.start({ screenshots: true, snapshots: true });
     const observations = await run({
       context, kibana: stand.kibana, fixture: dataset, fieldCaps,
+      stand: name,
       victoriaTraffic: stand.victorialogs && process.env.COMPAT_VL_TRAFFIC_URL,
     });
     await context.tracing.stop();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { defineLogMappings, rawRequest, seedElasticsearch, seedVictoriaLogs, waitUntil } from './fixture.mjs';
-import { compareREST } from './rest-case.mjs';
+import { compareREST, observeUnsupportedLogPage, unsupportedLogPage } from './rest-case.mjs';
 
 export const dateNanosSource = {
   sha: '104cb8651ae63460f8147c582dcdbf5c38451712',
@@ -81,7 +81,8 @@ export function dateNanosSort({ elasticsearch, adapter, victorialogs }) {
       }
     },
     runBaseline: () => Promise.all(requests.map((query) => observe(elasticsearch, query))),
-    runCandidate: () => Promise.all(requests.map((query) => observe(adapter, query))),
-    requests, expectations,
+    runCandidate: () => Promise.all(requests.map(async ({ method, path, body }) =>
+      observeUnsupportedLogPage(await rawRequest(adapter, path, { method, body }), /Sorting by "date"/))),
+    requests, expectations, candidateExpectations: requests.map(() => unsupportedLogPage),
   });
 }

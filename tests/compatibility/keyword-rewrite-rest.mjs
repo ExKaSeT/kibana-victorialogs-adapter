@@ -18,7 +18,7 @@ const end = '2026-03-08T00:01:00.000Z';
 const long = 'a'.repeat(300) + '😀'.repeat(130) + ' exact';
 const longPrefix = long + ' suffix';
 const componentKeyword = 'component.keyword';
-const timeSort = [{ '@timestamp': 'asc' }];
+const timeSort = [{ '@timestamp': 'asc' }, { _doc: 'asc' }];
 const doc = (event_id, seconds, fields) => ({
   _id: event_id, event_id, _time: `2026-03-08T00:00:0${seconds}.000Z`, ...fields,
 });
@@ -82,7 +82,8 @@ async function seedReference() {
 }
 
 function reference(body) {
-  return request(elasticsearch, `/${declared}/_search`, { method: 'POST', body });
+  const original = body.sort === timeSort ? { ...body, sort: timeSort.slice(0, 1) } : body;
+  return request(elasticsearch, `/${declared}/_search`, { method: 'POST', body: original });
 }
 
 async function checkMappings() {

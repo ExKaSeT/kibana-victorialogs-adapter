@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { defineLogMappings, rawRequest, seedElasticsearch, seedVictoriaLogs, waitUntil } from './fixture.mjs';
-import { compareREST } from './rest-case.mjs';
+import { compareREST, observeUnsupportedLogPage, unsupportedLogPage } from './rest-case.mjs';
 
 const directory = 'rest-api-spec/src/yamlRestTest/resources/rest-api-spec/test/search';
 export const paginationSource = {
@@ -47,10 +47,10 @@ const dates = [
   dateCorpus('date_nanos', '2019-10-21 00:30:04.828740', '2019-10-21 08:30:04.828733', '1571617804828740000', '1571646604828733000'),
 ];
 
-function search(name, dataset, body, expected, query = '') {
+function search(name, dataset, body, expected, { query = '', unsupported } = {}) {
   return {
     name, path: `/${dataset.index}/_search${query}`, method: 'POST',
-    body: { query: { term: { fixture: dataset.tag } }, ...body }, expected,
+    body: { query: { term: { fixture: dataset.tag } }, ...body }, expected, unsupported,
   };
 }
 
@@ -71,27 +71,29 @@ function dateCases(dataset) {
   ].map(([name, after, event, sort]) => search(`${index} ${name}`, dataset, {
     size: 1, sort: [{ timestamp: 'desc' }], ...(after !== undefined && { search_after: [after] }),
   }, success(2, event ? [hit(event.event_id, [Number.isSafeInteger(Number(sort)) ? Number(sort) : { integer: sort }],
-    { index, timestamp: event.timestamp })] : [])));
+    { index, timestamp: event.timestamp })] : []), { unsupported: /Sorting by "timestamp"/ }));
 }
 
 function paginationCases() {
   const records = [hit('172', [24, 172]), hit('42', [18, 42]), hit('1', [18, 1])];
   const offsets = [0, 1, 2, 3, 10].map((from) => search(`from ${from}`, offset, {
     from, size: 1, sort: [{ age: 'desc' }, { id: 'desc' }],
-  }, success(3, records.slice(from, from + 1))));
+  }, success(3, records.slice(from, from + 1)), { unsupported: from ? /\bfrom\b/ : /Sorting by "age"/ }));
   return [
     ...offsets,
     search('field collapsing and from', collapse, { from: 2, collapse: { field: 'numeric_group' }, sort: [{ sort: 'desc' }] },
-      success(6, [hit('4', [10], { index: collapse.index, group: [25], innerHits: false })], true), intTotal),
-    search('request window limits', offset, {}, { status: 400, error: true }, `${intTotal}&from=10000`),
-    search('negative URL offset', offset, {}, { status: 400, error: true }, `${intTotal}&from=-1`),
-    search('negative body offset', offset, { from: -1 }, { status: 400, error: true }, intTotal),
+      success(6, [hit('4', [10], { index: collapse.index, group: [25], innerHits: false })], true),
+      { query: intTotal, unsupported: /\bfrom\b/ }),
+    search('request window limits', offset, {}, { status: 400, error: true }, { query: `${intTotal}&from=10000` }),
+    search('negative URL offset', offset, {}, { status: 400, error: true }, { query: `${intTotal}&from=-1` }),
+    search('negative body offset', offset, { from: -1 }, { status: 400, error: true }, { query: intTotal }),
     ...dates.flatMap(dateCases),
   ];
 }
 
-async function observe(base, { method, path, body, name }) {
+async function observe(base, { method, path, body, name }, unsupported) {
   const response = await rawRequest(base, path, { method, body });
+  if (unsupported) return observeUnsupportedLogPage(response, unsupported);
   if (!response.ok) {
     const pattern = name === 'request window limits' ? /Result window is too large.*\[10000\].*\[10010\]/s
       : /\[from\] parameter cannot be negative but was \[-1\]/;
@@ -111,8 +113,7 @@ async function observe(base, { method, path, body, name }) {
 export function paginationREST({ elasticsearch, adapter, victorialogs }) {
   const datasets = [offset, collapse, ...dates];
   const cases = paginationCases();
-  const requests = cases.map(({ expected, ...request }) => ({ ...request, body: JSON.stringify(request.body) }));
-  const run = (base) => Promise.all(cases.map((item) => observe(base, item)));
+  const requests = cases.map(({ expected, unsupported, ...request }) => ({ ...request, body: JSON.stringify(request.body) }));
   return compareREST({
     setupBaseline: () => Promise.all(datasets.map((dataset) => seedElasticsearch(elasticsearch, dataset))),
     setupCandidate: async () => {
@@ -131,7 +132,10 @@ export function paginationREST({ elasticsearch, adapter, victorialogs }) {
         });
       }
     },
-    runBaseline: () => run(elasticsearch), runCandidate: () => run(adapter),
-    expectations: cases.map(({ expected }) => expected), requests,
+    runBaseline: () => Promise.all(cases.map((item) => observe(elasticsearch, item))),
+    runCandidate: () => Promise.all(cases.map((item) => observe(adapter, item, item.unsupported))),
+    expectations: cases.map(({ expected }) => expected),
+    candidateExpectations: cases.map(({ expected, unsupported }) => unsupported ? unsupportedLogPage : expected),
+    requests,
   });
 }
