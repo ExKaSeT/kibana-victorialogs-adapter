@@ -1,0 +1,14 @@
+# Disposable candidate-only R16; no host ports.
+services:
+  victorialogs:
+    cpus: 2
+    mem_limit: 2g
+  adapter:
+    environment:
+      PROXY_STREAM_FIELDS: app
+      PROXY_FIELD_CACHE_TTL: 1h
+  checks:
+    volumes:
+      - ../tests/compatibility/discover-r16.mjs:/tests/discover-r16.mjs:ro
+      - ../tests/compatibility/discover-r16-history.mjs:/tests/discover-r16-history.mjs:ro
+      - ../tests/compatibility/discover-r16-minimal.mjs:/tests/discover-r16-minimal.mjs:ro

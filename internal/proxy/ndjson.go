@@ -12,7 +12,6 @@ import (
 const (
 	// Path suffixes for log-query sub-routes.
 	msearchPathSuffix = "/_msearch"
-	scrollPath        = "/_search/scroll"
 
 	// NDJSON scanner buffer sizes.
 	ndjsonScannerInit = 64 * 1024
@@ -50,8 +49,14 @@ func isMSearch(path string) bool {
 	return strings.HasSuffix(path, msearchPathSuffix)
 }
 
-func isScrollContinue(path string) bool {
-	return strings.HasSuffix(path, scrollPath)
+func hasScrollOption(raw json.RawMessage) bool {
+	var options struct {
+		Scroll json.RawMessage `json:"scroll"`
+	}
+	if json.Unmarshal(raw, &options) != nil {
+		return false
+	}
+	return options.Scroll != nil
 }
 
 type msearchHeader struct {
@@ -67,13 +72,25 @@ func parseMSearchHeader(header json.RawMessage, fallback string) ([]string, *boo
 	var names []string
 	var index string
 	if len(entry.Index) == 0 || json.Unmarshal(entry.Index, &index) == nil {
-		if index == "" {
-			index = fallback
-		}
 		names = []string{index}
 	} else if err := json.Unmarshal(entry.Index, &names); err != nil {
 		return nil, nil, fmt.Errorf("invalid msearch index: %w", err)
 	}
+	return searchIndices(names, fallback), entry.IgnoreUnavailable, nil
+}
+
+func searchIndices(names []string, fallback string) []string {
+	indices := splitIndexNames(names)
+	if len(indices) == 0 {
+		indices = splitIndexNames([]string{fallback})
+	}
+	if len(indices) == 0 {
+		return []string{defaultIndex}
+	}
+	return indices
+}
+
+func splitIndexNames(names []string) []string {
 	var indices []string
 	for _, name := range names {
 		for _, index := range strings.Split(name, ",") {
@@ -82,10 +99,7 @@ func parseMSearchHeader(header json.RawMessage, fallback string) ([]string, *boo
 			}
 		}
 	}
-	if len(indices) == 0 {
-		indices = []string{fallback}
-	}
-	return indices, entry.IgnoreUnavailable, nil
+	return indices
 }
 
 func msearchIndexNotFound(index string) map[string]any {

@@ -85,6 +85,7 @@ func (p *logPage) applyWindowParams(r *http.Request) error {
 		}
 	}
 	if p.from > maxLogResultWindow || p.size > maxLogResultWindow-p.from {
+		//nolint:staticcheck // Preserve the Elasticsearch-compatible error message.
 		return fmt.Errorf("Result window is too large, from + size must be less than or equal to: [%d] but was [%d]",
 			maxLogResultWindow, uint64(p.from)+uint64(p.size))
 	}

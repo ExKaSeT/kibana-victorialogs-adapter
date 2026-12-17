@@ -128,10 +128,10 @@ export async function openDashboard(page, kibana, { from, to }, id = dashboardId
   await page.getByText(searchTitle, { exact: true }).first().waitFor({ state: 'visible' });
 }
 
-export async function readIDs(page) {
+export async function readIDs(page, timeout) {
   const cells = page.locator('[data-test-subj="dataGridRowCell"][data-gridcell-column-id="event_id"]');
   const values = cells.locator('.unifiedDataTable__cellValue');
-  await values.first().waitFor({ state: 'visible' });
+  await values.first().waitFor({ state: 'visible', timeout });
   return values.evaluateAll(items => items
     .map(value => ({
       index: Number(value.closest('[data-gridcell-visible-row-index]').dataset.gridcellVisibleRowIndex),

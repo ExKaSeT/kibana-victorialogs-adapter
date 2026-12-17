@@ -65,6 +65,44 @@ services:
 
 ## Performance and focused checks
 
+Run one Docker suite at a time. Stop its stack before starting a different suite.
+Use `-p 1` for Go packages. Run the following sequences separately.
+
+The deadline test counts browser batches, incoming async searches and downstream queries.
+It injects a short timeout and a stalled response on a disposable network.
+The candidate also runs an isolated CPU-bound synthetic histogram with the actual
+30 s server cap and 45 s Kibana deadlines. The server has one CPU and receives
+no timeout hint for this specific check. Allow for startup and an additional
+10 s observation window. Never point this override at a shared backend.
+For a control run use a separate project with the adapter image built from `a22b446`
+and append `--baseline` to the Node command. The control expects four attempts.
+
+```sh
+docker compose -p kvl-deadlines -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-deadlines.yml build checks
+docker compose -p kvl-deadlines -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-deadlines.yml up -d --build kibana-candidate
+docker compose -p kvl-deadlines -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-deadlines.yml run -T --no-deps --rm --entrypoint node checks /tests/discover-deadlines.mjs
+docker compose -p kvl-deadlines -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-deadlines.yml down
+```
+
+Check casing, exclusions and exact matches with the traffic proxy.
+
+```sh
+docker compose -p kvl-case -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-traffic.yml build checks
+docker compose -p kvl-case -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-traffic.yml up -d --build adapter
+docker compose -p kvl-case -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-traffic.yml run -T --no-deps --rm --entrypoint node checks /tests/discover-case-perf.mjs
+docker compose -p kvl-case -f docker/docker-compose.compatibility.yml -f docker/docker-compose.compatibility-traffic.yml down
+```
+
+For the filter benchmark use a fresh disposable project. The runner seeds a dedicated
+tenant and refuses to reuse a nonempty dataset. Run from the repository root.
+
+```sh
+docker compose -p kvl-filter-perf -f docker/docker-compose.compatibility.yml build checks
+docker compose -p kvl-filter-perf -f docker/docker-compose.compatibility.yml up -d victorialogs
+docker compose -p kvl-filter-perf -f docker/docker-compose.compatibility.yml run -T --no-deps --rm --entrypoint node checks /tests/discover-filter-perf.mjs --repeat
+docker compose -p kvl-filter-perf -f docker/docker-compose.compatibility.yml down
+```
+
 | Purpose | Existing runner and baseline |
 |---|---|
 | Discover first page and cursor, both directions | `discover-page-perf.mjs`, repeat with `--old-new`. Baseline `d1eb12a`. [Commands](archive/TESTING.md#discover-page-traffic) |

@@ -92,7 +92,7 @@ func (p *compositePage) add(tuple []any, count int64) {
 	heap.Push(p, group)
 }
 
-func formatCompositePage(rows []AggRow, spec AggSpecInfo) map[string]any {
+func (f *aggFormatter) formatCompositePage(rows []AggRow, spec AggSpecInfo) map[string]any {
 	sources := compositeSources(spec)
 	limit := spec.Size
 	if limit <= 0 {
@@ -101,20 +101,29 @@ func formatCompositePage(rows []AggRow, spec AggSpecInfo) map[string]any {
 	page := compositePage{limit: limit, sources: sources, groups: make(map[string]*compositeGroup)}
 	cursor := compositeCursor(spec.Raw, sources)
 	for _, row := range rows {
-		forEachCompositeKey(row, sources, cursor, limit, func(tuple []any) {
+		if f.stopped() {
+			return nil
+		}
+		f.forEachCompositeKey(row, sources, cursor, limit, func(tuple []any) {
 			page.add(tuple, row.Count)
 		})
 	}
-	return page.response()
+	if f.stoppedNow() {
+		return nil
+	}
+	return page.response(f)
 }
 
-func (p *compositePage) response() map[string]any {
+func (p *compositePage) response(f *aggFormatter) map[string]any {
 	slices.SortFunc(p.heap, func(left, right *compositeGroup) int {
 		return compareCompositeTuple(left.tuple, right.tuple, p.sources)
 	})
 	buckets := make([]map[string]any, 0, p.Len())
 	var after map[string]any
 	for _, group := range p.heap {
+		if f.stopped() {
+			return nil
+		}
 		key := make(map[string]any, len(p.sources))
 		for i, source := range p.sources {
 			key[source.name] = group.tuple[i]
@@ -141,13 +150,16 @@ func compositeCursor(raw map[string]any, sources []compositeSource) []any {
 	return cursor
 }
 
-func forEachCompositeKey(row AggRow, sources []compositeSource, cursor []any, limit int, visit func([]any)) {
+func (f *aggFormatter) forEachCompositeKey(row AggRow, sources []compositeSource, cursor []any, limit int, visit func([]any)) {
 	if len(sources) == 0 {
 		return
 	}
 	columns := make([][]any, len(sources))
 	for i, source := range sources {
-		columns[i] = compositeValues(row.Fields[source.field], source)
+		if f.stopped() {
+			return
+		}
+		columns[i] = f.compositeValues(row.Fields[source.field], source)
 		if len(columns[i]) == 0 {
 			return
 		}
@@ -157,7 +169,7 @@ func forEachCompositeKey(row AggRow, sources []compositeSource, cursor []any, li
 	}
 	product := compositeProduct{
 		columns: columns, sources: sources, cursor: cursor, tuple: make([]any, len(columns)),
-		remaining: limit, visit: visit,
+		remaining: limit, visit: visit, formatter: f,
 	}
 	product.walk(0, cursor != nil)
 }
@@ -168,11 +180,16 @@ type compositeProduct struct {
 	cursor, tuple []any
 	remaining     int
 	visit         func([]any)
+	formatter     *aggFormatter
 }
 
 // Each tuple's page-sized prefix suffices. Every discarded key has at
 // least a full page of distinct smaller keys from that same raw tuple.
 func (p *compositeProduct) walk(i int, cursorPrefix bool) {
+	if p.formatter.stopped() {
+		p.remaining = 0
+		return
+	}
 	if i == len(p.columns) {
 		if !cursorPrefix {
 			p.visit(p.tuple)
@@ -195,7 +212,7 @@ func (p *compositeProduct) walk(i int, cursorPrefix bool) {
 	}
 }
 
-func compositeValues(raw any, source compositeSource) []any {
+func (f *aggFormatter) compositeValues(raw any, source compositeSource) []any {
 	values := []any{raw}
 	if text, ok := raw.(string); ok && strings.HasPrefix(text, "[") && json.Valid([]byte(text)) {
 		// VictoriaLogs represents both JSON arrays and identical literal
@@ -207,6 +224,9 @@ func compositeValues(raw any, source compositeSource) []any {
 	out := make([]any, 0, len(values))
 	distinct := make(map[any]struct{}, len(values))
 	for _, rawValue := range values {
+		if f.stopped() {
+			return nil
+		}
 		value := typedCompositeValue(rawValue, source.fieldType)
 		if _, exists := distinct[value]; value != nil && !exists {
 			out = append(out, value)

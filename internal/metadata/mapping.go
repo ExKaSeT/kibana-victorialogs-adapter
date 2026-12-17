@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"context"
 	"net/http"
 
 	"example.com/kibana-victorialogs-adapter/internal/logfields"
@@ -14,7 +15,10 @@ func (r *Registry) mapping(w http.ResponseWriter, req *http.Request) error {
 		result[index] = map[string]any{"mappings": mapping}
 	}
 	if streams := r.unmappedStreams(selector, mappings); len(streams) > 0 {
-		properties := r.inferredProperties()
+		properties, err := r.inferredProperties(req.Context())
+		if err != nil {
+			return err
+		}
 		for _, stream := range streams {
 			result[stream] = map[string]any{"mappings": map[string]any{"properties": properties}}
 		}
@@ -23,12 +27,15 @@ func (r *Registry) mapping(w http.ResponseWriter, req *http.Request) error {
 	return nil
 }
 
-func (r *Registry) inferredProperties() map[string]MappingField {
+func (r *Registry) inferredProperties(ctx context.Context) (map[string]MappingField, error) {
 	properties := map[string]MappingField{esTimeField: {Type: "date"}}
 	if r.cache == nil {
-		return properties
+		return properties, nil
 	}
-	fields, _ := r.cache.Get()
+	fields, err := r.cache.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, f := range fields {
 		if internalVLFields[f.Name] || f.Name == esTimeField {
 			continue
@@ -50,7 +57,7 @@ func (r *Registry) inferredProperties() map[string]MappingField {
 			properties[name] = field
 		}
 	}
-	return properties
+	return properties, nil
 }
 
 func vlTypeToES(vlType string) string {

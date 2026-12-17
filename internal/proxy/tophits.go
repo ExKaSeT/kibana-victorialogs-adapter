@@ -23,7 +23,7 @@ func topLevelTopHits(specs []query.AggSpec) *query.AggSpec {
 // topHitsParams reads a top_hits agg's size and sort (field, direction) from its
 // raw params. ES defaults: size 3, sort by score; the adapter defaults to the
 // most-recent docs (_time desc) since VL scoring differs from ES relevance.
-func topHitsParams(raw map[string]any) (int, string, string) {
+func topHitsParams(raw map[string]any) (int, string, string, error) {
 	size := 3
 	if s, ok := raw["size"].(float64); ok {
 		size = int(s)
@@ -31,6 +31,9 @@ func topHitsParams(raw map[string]any) (int, string, string) {
 	field, dir := "_time", "desc"
 	if arr, ok := raw["sort"].([]any); ok && len(arr) > 0 {
 		if m, ok := arr[0].(map[string]any); ok {
+			if len(m) > 1 {
+				return 0, "", "", &query.UnsupportedFeatureError{Kind: query.KindAggregation, Feature: "top_hits", Reason: "sort entry must select one field"}
+			}
 			for k, v := range m {
 				field = esFieldToVL(k)
 				switch vv := v.(type) {
@@ -45,7 +48,10 @@ func topHitsParams(raw map[string]any) (int, string, string) {
 			}
 		}
 	}
-	return size, field, dir
+	if dir != "asc" && dir != "desc" {
+		return 0, "", "", &query.UnsupportedFeatureError{Kind: query.KindAggregation, Feature: "top_hits", Reason: "unsupported sort direction"}
+	}
+	return size, field, dir, nil
 }
 
 func esFieldToVL(field string) string {
@@ -55,31 +61,52 @@ func esFieldToVL(field string) string {
 	return field
 }
 
+func validateTopHitsSort(specs []query.AggSpec) error {
+	for _, spec := range specs {
+		if spec.Kind == "top_hits" {
+			if _, _, _, err := topHitsParams(spec.Raw); err != nil {
+				return err
+			}
+		}
+		if err := validateTopHitsSort(spec.SubAggs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // fetchTopHitsDocs fetches the top-N docs (sorted) matching baseFilter from VL.
-func (p *Proxy) fetchTopHitsDocs(r *http.Request, baseFilter string, tr query.TimeRange, th *query.AggSpec, index string, aliases map[string]string) []response.ESHit {
-	size, field, dir := topHitsParams(th.Raw)
+func (p *Proxy) fetchTopHitsDocs(r *http.Request, baseFilter string, tr query.TimeRange, th *query.AggSpec, index string, aliases map[string]string) ([]response.ESHit, error) {
+	size, field, dir, err := topHitsParams(th.Raw)
+	if err != nil {
+		return nil, err
+	}
 	if source := aliases[field]; source != "" {
 		field = strconv.Quote(source)
+	} else {
+		field = query.FormatField(field)
 	}
 	q := fmt.Sprintf("%s | sort by (%s %s) limit %d", baseFilter, field, dir, size)
 	vlBody, err := p.vl.Query(r.Context(), q, tr.Start, tr.End, size)
 	if err != nil {
-		p.incBackendErrors(backendVL)
-		return nil
+		return nil, err
 	}
 	defer vlBody.Close()
 	hits, err := response.Format(vlBody, index)
-	if err != nil || hits == nil {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return hits.Hits.Hits
+	return hits.Hits.Hits, nil
 }
 
 // executeTopHits runs a top-level top_hits aggregation: fetches the top N docs
 // (sorted) from VictoriaLogs and returns them under aggregations.<name>.hits,
 // matching the ES top_hits result shape.
 func (p *Proxy) executeTopHits(r *http.Request, logsql string, tr query.TimeRange, th *query.AggSpec, index string, aliases map[string]string) searchOutcome {
-	docs := p.fetchTopHitsDocs(r, logsql, tr, th, index, aliases)
+	docs, err := p.fetchTopHitsDocs(r, logsql, tr, th, index, aliases)
+	if err != nil {
+		return p.searchFailure(r.Context(), err)
+	}
 	resp := emptySearchResponse()
 	resp.Aggs = response.ESAggregations{th.Name: map[string]any{
 		"hits": response.ESHits{
@@ -88,13 +115,13 @@ func (p *Proxy) executeTopHits(r *http.Request, logsql string, tr query.TimeRang
 			Hits:     docs,
 		},
 	}}
-	return searchOutcome{resp: resp, logsql: logsql, tr: tr, status: http.StatusOK}
+	return searchOutcome{resp: resp, status: http.StatusOK}
 }
 
 // attachNestedTopHits fills a top_hits sub-aggregation nested under top-level
 // terms buckets: for each bucket key, fetch the top-N matching docs and attach
 // them under aggregations.<bucket>.buckets[].<top_hits>.hits.
-func (p *Proxy) attachNestedTopHits(r *http.Request, aggs response.ESAggregations, specs []query.AggSpec, base string, tr query.TimeRange, index string, aliases map[string]string) {
+func (p *Proxy) attachNestedTopHits(r *http.Request, aggs response.ESAggregations, specs []query.AggSpec, base string, tr query.TimeRange, index string, aliases map[string]string) error {
 	for si := range specs {
 		spec := specs[si]
 		// top_hits per bucket is supported under terms (point filter) and
@@ -124,7 +151,10 @@ func (p *Proxy) attachNestedTopHits(r *http.Request, aggs response.ESAggregation
 				continue
 			}
 			filter := query.ConjoinFilters(base, bf)
-			docs := p.fetchTopHitsDocs(r, filter, tr, th, index, aliases)
+			docs, err := p.fetchTopHitsDocs(r, filter, tr, th, index, aliases)
+			if err != nil {
+				return err
+			}
 			if b.Aggs == nil {
 				b.Aggs = response.ESAggregations{}
 			}
@@ -137,6 +167,7 @@ func (p *Proxy) attachNestedTopHits(r *http.Request, aggs response.ESAggregation
 			}
 		}
 	}
+	return nil
 }
 
 // vlQuote quotes a term value for LogsQL unless it is a bare number.
@@ -147,7 +178,7 @@ func vlQuote(s string) string {
 	if _, err := strconv.ParseFloat(s, 64); err == nil {
 		return s
 	}
-	return "\"" + s + "\""
+	return strconv.Quote(s)
 }
 
 // bucketTopHitsFilter builds the LogsQL filter that selects a bucket's docs for a
@@ -159,14 +190,15 @@ func bucketTopHitsFilter(spec query.AggSpec, b response.ESAggBucket) (string, bo
 		if spec.SourceField != "" {
 			return fmt.Sprintf("%q:=%q", spec.SourceField, fmt.Sprint(b.Key)), true
 		}
-		return fmt.Sprintf("%s:%s", spec.Field, vlQuote(fmt.Sprint(b.Key))), true
+		return fmt.Sprintf("%s:%s", query.FormatField(spec.Field), vlQuote(fmt.Sprint(b.Key))), true
 	case "histogram":
 		start := toFloat64Any(b.Key)
 		step, err := strconv.ParseFloat(spec.Interval, 64)
 		if err != nil || step <= 0 {
 			return "", false
 		}
-		return fmt.Sprintf("%s:>=%v AND %s:<%v", spec.BackendField(), start, spec.BackendField(), start+step), true
+		field := query.FormatField(spec.BackendField())
+		return fmt.Sprintf("%s:>=%v AND %s:<%v", field, start, field, start+step), true
 	}
 	return "", false
 }

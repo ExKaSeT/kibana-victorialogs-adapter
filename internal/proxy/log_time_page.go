@@ -20,21 +20,26 @@ type logTimePage struct {
 func discoverTimePage(page logPage) (logTimePage, error) {
 	const useTimeSort = " Use the @timestamp sort in Discover."
 	if page.from != 0 {
+		//nolint:staticcheck // Preserve the public error message shown in Discover.
 		return logTimePage{}, fmt.Errorf("Nonzero from (%d) is unsupported for log searches. Use search_after with the @timestamp sort in Discover.", page.from)
 	}
 	if page.collapse != "" {
+		//nolint:staticcheck // Preserve the public error message shown in Discover.
 		return logTimePage{}, fmt.Errorf("Collapse by %q is unsupported for log searches.", page.collapse)
 	}
 	for _, field := range page.sort {
 		if field.field != "@timestamp" && field.field != "_doc" {
+			//nolint:staticcheck // Preserve the public error message shown in Discover.
 			return logTimePage{}, fmt.Errorf("Sorting by %q is unsupported for log searches."+useTimeSort, field.field)
 		}
 	}
 	if len(page.sort) != 2 || page.sort[0].field != "@timestamp" || page.sort[1].field != "_doc" {
+		//nolint:staticcheck // Preserve the public error message shown in Discover.
 		return logTimePage{}, errors.New("Log searches require @timestamp followed by _doc for time sorting." + useTimeSort)
 	}
 	field := page.sort[0]
 	if len(field.missing) != 0 {
+		//nolint:staticcheck // Preserve the public error message shown in Discover.
 		return logTimePage{}, errors.New("The missing option is unsupported for @timestamp sorting." + useTimeSort)
 	}
 	selection := logTimePage{precision: time.Millisecond, desc: field.desc}
@@ -44,15 +49,18 @@ func discoverTimePage(page logPage) (logTimePage, error) {
 		selection.precision = time.Nanosecond
 	case "date":
 	default:
+		//nolint:staticcheck // Preserve the public error message shown in Discover.
 		return logTimePage{}, fmt.Errorf("Sorting @timestamp as %q is unsupported. Use date or date_nanos.", sortType)
 	}
 	switch field.format {
 	case "", "strict_date_optional_time_nanos":
 	case "strict_date_optional_time":
 		if selection.precision == time.Nanosecond {
+			//nolint:staticcheck // Preserve the public error message shown in Discover.
 			return logTimePage{}, errors.New("The strict_date_optional_time format is unsupported for date_nanos sorting. Use strict_date_optional_time_nanos.")
 		}
 	default:
+		//nolint:staticcheck // Preserve the public error message shown in Discover.
 		return logTimePage{}, fmt.Errorf("The format %q is unsupported for @timestamp sorting."+useTimeSort, field.format)
 	}
 	if len(page.after) > 0 {
@@ -62,6 +70,7 @@ func discoverTimePage(page logPage) (logTimePage, error) {
 		}
 		cursor, err := cursorLogSortValue(field, raw, logSortValue{})
 		if err != nil || cursor.kind != logSortDate || cursor.date.IsZero() {
+			//nolint:staticcheck // Preserve the public error message shown in Discover.
 			return logTimePage{}, errors.New("The search_after cursor must contain an @timestamp value. Use the sort tuple returned by the previous page.")
 		}
 		selection.cursor = cursor.date.Truncate(selection.precision)

@@ -4,7 +4,16 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 )
+
+// FormatField renders a field name as a single LogsQL token.
+func FormatField(field string) string {
+	if bareTerm.MatchString(field) && !strings.HasPrefix(field, "-") {
+		return field
+	}
+	return strconv.Quote(field)
+}
 
 // FieldValueError is a value rejected by the Elasticsearch field's mapping.
 type FieldValueError struct {

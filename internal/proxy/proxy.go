@@ -12,7 +12,6 @@ import (
 	"example.com/kibana-victorialogs-adapter/internal/metadata"
 	"example.com/kibana-victorialogs-adapter/internal/metrics"
 	"example.com/kibana-victorialogs-adapter/internal/query"
-	"example.com/kibana-victorialogs-adapter/internal/response"
 	"example.com/kibana-victorialogs-adapter/internal/savedobjects"
 	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
@@ -32,44 +31,36 @@ type Options struct {
 	Metadata     *metadata.Registry
 	Logger       *slog.Logger
 	Metrics      *metrics.Metrics
-	Scrolls      *response.ScrollStore
 	SavedObjects *savedobjects.Handler
 	Security     http.HandlerFunc
-	// StreamThreshold streams _search hits straight to the wire when the
-	// requested size is at least this value; 0 disables streaming.
-	StreamThreshold int
 	// Tenants routes log queries to VictoriaLogs tenants by index pattern;
 	// nil (or no matching rule) targets VL's default tenant.
 	Tenants *tenant.Resolver
 }
 
 type Proxy struct {
-	classifier      Classifier
-	vl              LogQuerier
-	metadata        *metadata.Registry
-	metrics         *metrics.Metrics
-	logger          *slog.Logger
-	translator      *query.Translator
-	scrolls         *response.ScrollStore
-	savedobjects    *savedobjects.Handler
-	security        http.HandlerFunc
-	streamThreshold int
-	tenants         *tenant.Resolver
+	classifier   Classifier
+	vl           LogQuerier
+	metadata     *metadata.Registry
+	metrics      *metrics.Metrics
+	logger       *slog.Logger
+	translator   *query.Translator
+	savedobjects *savedobjects.Handler
+	security     http.HandlerFunc
+	tenants      *tenant.Resolver
 }
 
 func New(opts Options) *Proxy {
 	return &Proxy{
-		classifier:      NewPathClassifier(),
-		vl:              opts.VL,
-		metadata:        opts.Metadata,
-		metrics:         opts.Metrics,
-		logger:          opts.Logger,
-		translator:      opts.Translator,
-		scrolls:         opts.Scrolls,
-		savedobjects:    opts.SavedObjects,
-		security:        opts.Security,
-		streamThreshold: opts.StreamThreshold,
-		tenants:         opts.Tenants,
+		classifier:   NewPathClassifier(),
+		vl:           opts.VL,
+		metadata:     opts.Metadata,
+		metrics:      opts.Metrics,
+		logger:       opts.Logger,
+		translator:   opts.Translator,
+		savedobjects: opts.SavedObjects,
+		security:     opts.Security,
+		tenants:      opts.Tenants,
 	}
 }
 
@@ -80,7 +71,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	route := p.classifier.Classify(r)
-	p.logger.Debug("request classified", "path", r.URL.Path, "route", route)
+	p.logger.Debug("request classified", "path", requestLogPath(r.URL.Path), "route", route)
 
 	routeLabel := route.String()
 	p.incRequestsTotal(routeLabel)
@@ -153,6 +144,6 @@ func (p *Proxy) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h(w, r); err != nil {
-		p.logger.Error("metadata handler", "path", r.URL.Path, "error", err)
+		p.writeSearchFailure(w, r, err)
 	}
 }

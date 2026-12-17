@@ -8,10 +8,7 @@ import (
 
 type BoolHandler struct {
 	registry *Registry
-}
-
-func NewBoolHandler(registry *Registry) *BoolHandler {
-	return &BoolHandler{registry: registry}
+	plan     filterPlan
 }
 
 func (h *BoolHandler) QueryType() string { return "bool" }
@@ -47,7 +44,7 @@ func (h *BoolHandler) Translate(node ASTNode) (string, error) {
 	if minimum > len(n.Should) {
 		return "", ErrMatchNone
 	}
-	var parts []string
+	var parts []andClause
 
 	for _, child := range conj {
 		translated, err := h.registry.Translate(child)
@@ -55,7 +52,7 @@ func (h *BoolHandler) Translate(node ASTNode) (string, error) {
 			return "", err
 		}
 		if translated != matchAllLogsQL {
-			parts = append(parts, translated)
+			parts = append(parts, andClause{translated, h.plan.priority(child, false)})
 		}
 	}
 
@@ -68,7 +65,7 @@ func (h *BoolHandler) Translate(node ASTNode) (string, error) {
 			if minimum == 1 && (len(parts) > 0 || len(n.MustNot) > 0) {
 				shouldExpr = "(" + shouldExpr + ")"
 			}
-			parts = append(parts, shouldExpr)
+			parts = append(parts, andClause{shouldExpr, fixedOrder})
 		}
 	}
 
@@ -84,13 +81,13 @@ func (h *BoolHandler) Translate(node ASTNode) (string, error) {
 		if translated == matchAllLogsQL {
 			return "", ErrMatchNone
 		}
-		parts = append(parts, "NOT "+groupBoolExpression(translated, true))
+		parts = append(parts, andClause{"NOT " + groupBoolExpression(translated, true), h.plan.priority(child, true)})
 	}
 
 	if len(parts) == 0 {
 		return matchAllLogsQL, nil
 	}
-	return joinBoolAnd(parts), nil
+	return joinBoolAnd(orderedFilters(parts)), nil
 }
 
 func (h *BoolHandler) translateShould(nodes []ASTNode, minimum int) (string, error) {

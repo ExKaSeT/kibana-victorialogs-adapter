@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-
-	"example.com/kibana-victorialogs-adapter/internal/logfields"
 )
 
 const (
@@ -78,7 +76,6 @@ func ScanHits(r io.Reader, index string, visit func(ESHit) error) error {
 }
 
 func makeHit(index string, entry map[string]any) ESHit {
-	logfields.RestoreEmptyStrings(entry)
 	// Collectors can carry an assigned Elasticsearch ID in the reserved _id
 	// field. Existing records still use the hash of their original fields.
 	id, _ := entry[vlHitIDField].(string)

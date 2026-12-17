@@ -47,6 +47,7 @@ const cases = [
   ['combined', [match('app', 'KEK')], [message], ['k-early', 'k-tie-1', 'k-tie-2'], selector],
   ['mixed-or', [either(selected, message)], [], ['api', ...kekIDs], null],
   ['negative', [], [match('app.keyword', 'KEK')], ['api', 'lower', 'missing', 'worker'], null],
+  ['grouped-negative', [], [selected, match('app.keyword', 'API')], ['lower', 'missing', 'worker'], '{app not_in ("KEK","API")}'],
   ['exists', [{ exists: { field: 'app' } }], [], ['api', ...kekIDs, 'lower', 'worker'], null],
   ['virtual-exists', [{ exists: { field: 'app.keyword' } }], [], ['api', ...kekIDs, 'lower', 'worker'], null],
   ['source-filter', [selected, match('group.keyword', 'one')], [], ['k-early', 'k-tie-1'], selector],
@@ -116,7 +117,7 @@ function checkSelector(requests, expected) {
   assert.ok(requests.length > 0);
   for (const { query } of requests) {
     if (expected) assert.ok(query.startsWith(expected), query);
-    else assert.doesNotMatch(query, /^\{app(?:=|\s+in\s)/);
+    else assert.doesNotMatch(query, /^\{app(?:=|\s+(?:not_)?in\s)/);
   }
 }
 
@@ -129,7 +130,10 @@ async function checkSearches() {
     const { response, requests } = await measured(() => load(body));
     const baseline = checkHits(await control(body), ids);
     const candidate = checkHits(response, ids);
-    checkSelector(requests, expected);
+    if (name === 'grouped-negative') {
+      assert.ok(requests.some(r => r.query === 'NOT app:in("KEK","API")'));
+      checkSelector(requests.filter(r => r.query.includes(' | stats ')), expected);
+    } else checkSelector(requests, expected);
     if (name.startsWith('virtual')) {
       for (const { query } of requests) assert.doesNotMatch(query, /\|\s*(?:copy|delete)\b|app\.keyword/);
     }

@@ -63,7 +63,7 @@ The adapter image runs as UID/GID `1001:1001` and opens `/data/savedobjects.db`.
 - **`PROXY_STREAM_FIELDS`** enables stream selectors for eligible exact filters on existing VictoriaLogs stream labels. A typical value is `container.labels.sage_env,app,container.name,host.name`. Enable it after checking that those labels also match in retained historical logs. [Enable stream fields](docs/SETUP.md#stream-fields) · [Supported filters](docs/API.md#stream-fields)
 - **`PROXY_FIELD_CACHE_TTL`** defaults to `5m`. The first request after expiry starts a background refresh and uses the previous field list. [Field discovery cache](docs/SETUP.md#field-discovery-cache)
 
-See the [environment example](.env.example) and [full configuration reference](docs/SETUP.md#configuration) for the other settings, including tenant routing and HTTP response streaming.
+See the [environment example](.env.example) and [full configuration reference](docs/SETUP.md#configuration) for the other settings, including tenant routing and VictoriaLogs stream fields.
 
 ## Reference
 

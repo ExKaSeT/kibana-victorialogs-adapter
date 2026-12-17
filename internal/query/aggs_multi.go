@@ -55,7 +55,7 @@ func (p *aggPlanner) walkMultiTerms(s AggSpec, path []string) (AggSpec, error) {
 	fields := multiTermsFields(s)
 	columns := make([]string, len(fields))
 	for i, field := range fields {
-		columns[i] = keywordAliases(p.opts.KeywordAliases).source(field)
+		columns[i] = FormatField(keywordAliases(p.opts.KeywordAliases).source(field))
 	}
 	token := p.groupPart(strings.Join(fields, ", "), columns...)
 	s.GroupFields = p.opts.KeywordAliases
@@ -94,13 +94,16 @@ func (p *aggPlanner) walkComposite(s AggSpec, path []string) (AggSpec, error) {
 	s.CompositeTypes = make(map[string]string, len(sources))
 	for i, src := range sources {
 		fields[i] = src.field
-		columns[i] = keywordAliases(p.opts.KeywordAliases).source(src.field)
+		physicalField := keywordAliases(p.opts.KeywordAliases).source(src.field)
+		sources[i].field = physicalField
 		s.CompositeTypes[src.field] = p.opts.FieldTypes[src.field]
 		if len(s.SubAggs) == 0 {
 			// Quoted fields keep this raw grouping separate from a multi_terms
 			// or a composite with child metrics over the same fields.
 			fields[i] = strconv.Quote(src.field)
-			columns[i] = strconv.Quote(columns[i])
+			columns[i] = strconv.Quote(physicalField)
+		} else {
+			columns[i] = FormatField(physicalField)
 		}
 	}
 	token := p.groupPart(strings.Join(fields, ", "), columns...)
@@ -113,9 +116,6 @@ func (p *aggPlanner) walkComposite(s AggSpec, path []string) (AggSpec, error) {
 		// cursor to the resulting keys, which differ from the raw values.
 		d.extraFilter = joinAggFilters(p.condChain...)
 		return s, nil
-	}
-	for i := range sources {
-		sources[i].field = columns[i]
 	}
 	if after := compositeAfterFilter(sources, compositeAfterValues(s)); after != "" {
 		if chain := joinAggFilters(p.condChain...); chain != "" {
@@ -176,7 +176,8 @@ func compositeAfterFilter(sources []compositeSource, after map[string]string) st
 		if !ok {
 			continue
 		}
-		gt := src.field + fmt.Sprintf(":>%q", val)
+		field := FormatField(src.field)
+		gt := field + fmt.Sprintf(":>%q", val)
 		// The leading clause is bare; each later clause ties back via the
 		// equalities accumulated so far, parenthesized to bind its ANDs.
 		cond := gt
@@ -184,7 +185,7 @@ func compositeAfterFilter(sources []compositeSource, after map[string]string) st
 			cond = "(" + strings.Join(prefix, " AND ") + " AND " + gt + ")"
 		}
 		clauses = append(clauses, cond)
-		prefix = append(prefix, src.field+fmt.Sprintf(":=%q", val))
+		prefix = append(prefix, field+fmt.Sprintf(":=%q", val))
 	}
 	return strings.Join(clauses, " OR ")
 }

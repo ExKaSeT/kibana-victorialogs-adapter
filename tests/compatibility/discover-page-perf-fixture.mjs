@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { defineLogMappings, ndjson, rawRequest, waitUntil } from './fixture.mjs';
+import { assertVictoriaRows, defineLogMappings, ndjson, rawRequest, waitUntil } from './fixture.mjs';
 
 const clock = Date.parse('2026-01-02T00:00:00.000Z');
 const datetime = (offsetMs) => new Date(clock + offsetMs).toISOString();
@@ -88,7 +88,11 @@ export async function preparePageFixture(victorialogs, adapterURLs, fixture) {
   } else {
     assert.equal(existing, fixture.rows.length, `existing fixture ${fixture.tag}`);
   }
-  await waitUntil(fixture.tag, 25_000, async () => assert.equal(await count(), fixture.rows.length));
+  await waitUntil(fixture.tag, 25_000, async () => {
+    await assertVictoriaRows(victorialogs, filter, fixture.rows.map(({ _id }) => _id), { idField: '_id' });
+    await assertVictoriaRows(victorialogs, `${filter} selected:="keep"`, fixture.events.map(({ _id }) => _id),
+      { idField: '_id', start: fixture.start, end: fixture.endExclusive });
+  });
 }
 
 export function discoverPage(fixture, size, overrides = {}) {

@@ -3,7 +3,7 @@ package proxy
 import (
 	"net/http"
 
-	"example.com/kibana-victorialogs-adapter"
+	adapter "example.com/kibana-victorialogs-adapter"
 	"github.com/go-chi/chi/v5"
 )
 

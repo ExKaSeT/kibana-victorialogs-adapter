@@ -8,7 +8,6 @@ type ESSearchResponse struct {
 	Shards   ESShard        `json:"_shards"`
 	Hits     ESHits         `json:"hits"`
 	Aggs     ESAggregations `json:"aggregations,omitempty"`
-	ScrollID string         `json:"_scroll_id,omitempty"`
 }
 
 type ESShard struct {

@@ -77,10 +77,13 @@ async function capture(lane) {
   return { adapterMs, requests, response };
 }
 
-function checkResponse({ response, requests }) {
+function checkResponse({ response, requests }, lane) {
   assert.equal(response.timed_out, false);
   assert.equal(response._shards.failed, 0);
-  assert.deepEqual(response.hits, { total: { value: 0, relation: 'eq' }, max_score: 0, hits: [] });
+  assert.deepEqual(response.hits, {
+    ...(lane === 'baseline' && { total: { value: 0, relation: 'eq' } }),
+    max_score: 0, hits: [],
+  });
   assert.deepEqual(response.aggregations, expected);
   assert.ok(requests.length, 'Expected captured VictoriaLogs traffic');
   for (const { query, status } of requests) {
@@ -117,7 +120,7 @@ async function measure(lanes, evidence) {
       const sample = await capture(lane);
       const current = evidence[lane];
       current.capture ??= sample;
-      checkResponse(sample);
+      checkResponse(sample, lane);
       assert.deepEqual(sample.requests.map(({ query }) => query), current.capture.requests.map(({ query }) => query));
       const stats = [];
       for (const entry of sample.requests) stats.push(await queryStats(entry));
@@ -171,7 +174,8 @@ try {
   await measure(lanes, report.evidence);
   const { baseline, candidate } = report.evidence;
   if (baseline && candidate) {
-    assert.deepEqual(candidate.capture.response, baseline.capture.response);
+    const { total: _total, ...baselineHits } = baseline.capture.response.hits;
+    assert.deepEqual(candidate.capture.response, { ...baseline.capture.response, hits: baselineHits });
     assert.equal(baseline.capture.requests.length, 2, 'The baseline should reproduce duplicate sampling');
     report.delta = Object.fromEntries(Object.entries(candidate.median).map(([metric, value]) => [metric, value - baseline.median[metric]]));
   }

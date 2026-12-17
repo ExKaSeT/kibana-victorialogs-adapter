@@ -23,7 +23,21 @@ func (h *WildcardHandler) Translate(node ASTNode) (string, error) {
 	case "keyword", "constant_keyword", "wildcard":
 		return regexpFilter(h.keywordAliases.source(n.Field), "^(?:"+wildcardPattern(n.Pattern, ".", ".*")+")$"), nil
 	}
-	return n.Field + ":" + n.Pattern, nil
+	field := h.keywordAliases.source(n.Field)
+	if n.Pattern == "*" {
+		return FormatField(field) + ":*", nil
+	}
+	if bareTerm.MatchString(n.Pattern) && !strings.HasPrefix(n.Pattern, "-") {
+		return FormatField(field) + ":" + n.Pattern, nil
+	}
+	if prefix, ok := strings.CutSuffix(n.Pattern, "*"); ok && bareTerm.MatchString(prefix) && !strings.HasPrefix(prefix, "-") {
+		return FormatField(field) + ":" + prefix + "*", nil
+	}
+	if simpleQueryStringTerm.MatchString(n.Pattern) {
+		word := `[\pL\pN_]`
+		return vlPhrase(field, `(?:^|[^\pL\pN_])`+wildcardPattern(n.Pattern, word, word+"*")+`(?:$|[^\pL\pN_])`), nil
+	}
+	return vlPhrase(field, wildcardPattern(n.Pattern, ".", ".*")), nil
 }
 
 func wildcardPattern(pattern, char, chars string) string {

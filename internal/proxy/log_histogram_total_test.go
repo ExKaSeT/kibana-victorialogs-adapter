@@ -88,7 +88,7 @@ func checkDiscoverHistogramTotal(t *testing.T, track, minimum string, empty, str
 	if stream {
 		registry.Cache = cache.NewFieldCache(cache.Config{VLURL: vl.URL})
 		registry.StreamFields = []string{"level"}
-		if _, err := registry.Cache.Get(); err != nil {
+		if _, err := registry.Cache.Get(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,7 +115,7 @@ func checkDiscoverHistogramTotal(t *testing.T, track, minimum string, empty, str
 	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
 		t.Fatalf("search status = %d, body = %s", rec.Code, rec.Body)
 	}
-	if total := got.Response.Hits.Total; total.Value != wantTotal || total.Relation != "eq" {
+	if total := got.Response.Hits.Total; total.Value != wantTotal || (track != "false" && total.Relation != "eq") || (track == "false" && total.Relation != "") {
 		t.Errorf("hits.total = %+v, want %d eq", total, wantTotal)
 	}
 	if agg, exists := got.Response.Aggregations["0"]; !exists || agg.Buckets == nil || !slices.Equal(agg.Buckets, wantBuckets) {
@@ -131,5 +131,114 @@ func checkDiscoverHistogramTotal(t *testing.T, track, minimum string, empty, str
 	}
 	if !slices.Equal(queries, want) {
 		t.Errorf("VictoriaLogs requests = %v, want %v", queries, want)
+	}
+}
+
+func TestDiscoverHistogramRejectsCorruptRows(t *testing.T) {
+	for _, tc := range []struct {
+		name, rows string
+		truncated  bool
+	}{
+		{name: "invalid count", rows: `{"_time":"2026-01-09T00:00:00Z","count":"bad"}`},
+		{name: "missing count", rows: `{"_time":"2026-01-09T00:00:00Z"}`},
+		{name: "wrong column name", rows: `{"_time":"2026-01-09T00:00:00Z","Count":"2"}`},
+		{name: "boolean count", rows: `{"_time":"2026-01-09T00:00:00Z","count":true}`},
+		{name: "null count", rows: `{"_time":"2026-01-09T00:00:00Z","count":null}`},
+		{name: "negative count", rows: `{"_time":"2026-01-09T00:00:00Z","count":"-1"}`},
+		{name: "fractional string", rows: `{"_time":"2026-01-09T00:00:00Z","count":"1.5"}`},
+		{name: "fractional number", rows: `{"_time":"2026-01-09T00:00:00Z","count":1.5}`},
+		{name: "out of range string", rows: `{"_time":"2026-01-09T00:00:00Z","count":"9223372036854775808"}`},
+		{name: "out of range number", rows: `{"_time":"2026-01-09T00:00:00Z","count":9223372036854775808}`},
+		{name: "invalid time", rows: `{"_time":"bad","count":"2"}`},
+		{name: "missing time", rows: `{"count":"2"}`},
+		{name: "array time", rows: `{"_time":"[\"2026-01-09T00:00:00Z\"]","count":"2"}`},
+		{name: "same bucket overflow", rows: `{"_time":"2026-01-09T00:00:00Z","count":"9223372036854775807"}
+{"_time":"2026-01-09T00:00:00Z","count":"9223372036854775807"}
+{"_time":"2026-01-09T00:00:00Z","count":"3"}`},
+		{name: "different bucket overflow", rows: `{"_time":"2026-01-09T00:00:00Z","count":"9223372036854775807"}
+{"_time":"2026-01-09T00:01:00Z","count":"1"}`},
+		{name: "malformed JSON", rows: `{"_time":"2026-01-09T00:00:00Z","count":`},
+		{name: "interrupted response", rows: `{"_time":"2026-01-09T00:00:00Z","count":"2"}`, truncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := make(chan string, 4)
+			vl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				logsQL := r.FormValue("query")
+				calls <- logsQL
+				if !strings.Contains(logsQL, "stats by (_time:1m)") {
+					fmt.Fprintln(w, `{"count":"2"}`)
+					return
+				}
+				if tc.truncated {
+					w.Header().Set("Content-Length", fmt.Sprint(len(tc.rows)+20))
+				}
+				fmt.Fprintln(w, tc.rows)
+			}))
+			defer vl.Close()
+			p := New(Options{VL: backend.NewVL(vl.URL), Translator: query.New(), Logger: slog.Default()})
+			rec := httptest.NewRecorder()
+			p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/logs/_async_search", strings.NewReader(discoverHistogramBody)))
+			if rec.Code != http.StatusBadGateway {
+				t.Errorf("status = %d, want 502; response: %s", rec.Code, rec.Body)
+			}
+			if len(calls) != 1 {
+				t.Errorf("backend requests = %d, want exactly one histogram query", len(calls))
+			}
+		})
+	}
+}
+
+func TestDiscoverHistogramPreservesExactNumericCount(t *testing.T) {
+	const count int64 = 9007199254740993
+	vl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.FormValue("query"), "stats by (_time:1m)") {
+			t.Errorf("unexpected query %s", r.FormValue("query"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, "{\"_time\":\"2026-01-09T00:00:00Z\",\"count\":%d}\n", count)
+	}))
+	defer vl.Close()
+	p := New(Options{VL: backend.NewVL(vl.URL), Translator: query.New(), Logger: slog.Default()})
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/logs/_async_search", strings.NewReader(discoverHistogramBody)))
+	var got struct {
+		Response struct {
+			Hits struct {
+				Total struct {
+					Value    int64
+					Relation string
+				}
+			}
+			Aggregations map[string]struct{ Buckets []discoverHistogramBucket }
+		}
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+		t.Fatalf("status = %d, response = %s", rec.Code, rec.Body)
+	}
+	if total := got.Response.Hits.Total; total.Value != count || total.Relation != "eq" {
+		t.Errorf("hits.total = %+v, want %d eq", total, count)
+	}
+	if buckets := got.Response.Aggregations["0"].Buckets; len(buckets) != 1 || buckets[0].Count != count {
+		t.Errorf("histogram = %+v, want count %d", buckets, count)
+	}
+}
+
+func TestMetricAggregationWithoutHistogramCount(t *testing.T) {
+	vl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.FormValue("query"), "avg(duration) as __m0") {
+			t.Errorf("unexpected query %s", r.FormValue("query"))
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintln(w, `{"__m0":"2.5"}`)
+	}))
+	defer vl.Close()
+	p := New(Options{VL: backend.NewVL(vl.URL), Translator: query.New(), Logger: slog.Default()})
+	rec := httptest.NewRecorder()
+	body := `{"size":0,"track_total_hits":false,"aggs":{"average":{"avg":{"field":"duration"}}}}`
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/logs/_search", strings.NewReader(body)))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"average":{"value":2.5}`) {
+		t.Fatalf("status = %d, response = %s", rec.Code, rec.Body)
 	}
 }

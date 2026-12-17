@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -64,8 +65,11 @@ func NewFieldCache(cfg Config) *FieldCache {
 }
 
 // Get waits for the initial field list and serves cached fields during refresh.
-func (c *FieldCache) Get() ([]FieldMeta, error) {
+func (c *FieldCache) Get(ctx context.Context) ([]FieldMeta, error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		c.mu.Lock()
 		fields, lastErr := c.fields, c.lastErr
 		if time.Now().Before(c.nextFetch) {
@@ -82,18 +86,25 @@ func (c *FieldCache) Get() ([]FieldMeta, error) {
 			if fields != nil {
 				return cloneFields(fields), nil
 			}
-			<-fetch.done
 		} else {
 			fetch = &fieldFetch{done: make(chan struct{})}
 			c.inFlight = fetch
 			fn := c.fetchFunc
 			c.mu.Unlock()
+			// The shared refresh has its own HTTP timeout and outlives any
+			// individual waiter, including the first one on a cold cache.
+			go c.refresh(fetch, fn)
 			if fields != nil {
-				go c.refresh(fetch, fn)
 				return cloneFields(fields), nil
 			}
-			c.refresh(fetch, fn)
-			<-fetch.done
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-fetch.done:
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		if fetch.fields != nil {

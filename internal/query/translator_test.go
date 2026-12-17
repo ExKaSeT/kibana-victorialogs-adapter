@@ -40,12 +40,11 @@ func TestTranslate(t *testing.T) {
 		{"query_string", `{"query":{"query_string":{"query":"error AND timeout"}}}`, "error AND timeout", false},
 		{"wildcard object", `{"query":{"wildcard":{"message":{"value":"error*"}}}}`, "message:error*", false},
 		{"wildcard string", `{"query":{"wildcard":{"message":"err*"}}}`, "message:err*", false},
-		{"exists", `{"query":{"exists":{"field":"status"}}}`, `("status":* OR _kvl_empty_fields:json_array_contains_any("status"))`, false},
-		{"empty term", `{"query":{"term":{"label":""}}}`, `_kvl_empty_fields:json_array_contains_any("label")`, false},
-		{"terms include empty", `{"query":{"terms":{"label":["","ok"]}}}`, `(label:in("ok") OR _kvl_empty_fields:json_array_contains_any("label"))`, false},
+		{"exists", `{"query":{"exists":{"field":"status"}}}`, `"status":*`, false},
+		{"terms include empty", `{"query":{"terms":{"label":["","ok"]}}}`, `label:in("ok")`, false},
 		{"prefix object", `{"query":{"prefix":{"host":{"value":"app"}}}}`, "host:app*", false},
 		{"prefix string", `{"query":{"prefix":{"host":"app"}}}`, "host:app*", false},
-		{"regexp", `{"query":{"regexp":{"path":{"value":".*\\.go$"}}}}`, `path:~".*\.go$"`, false},
+		{"regexp", `{"query":{"regexp":{"path":{"value":".*\\.go$"}}}}`, `path:~".*\\.go$"`, false},
 		{"fuzzy", `{"query":{"fuzzy":{"user":{"value":"alice"}}}}`, `user:~"alice"`, false},
 		{"unsupported type", `{"query":{"nested":{"path":"tags","query":{"term":{"tags.name":"web"}}}}}`, "", true},
 		{"missing query defaults to match-all (aggs only)", `{"aggs":{}}`, "*", false},
@@ -56,8 +55,8 @@ func TestTranslate(t *testing.T) {
 		{"match and", `{"query":{"match":{"msg":{"query":"foo bar","operator":"and"}}}}`, `msg:~"foo" AND msg:~"bar"`, false},
 		{"match empty is match-all", `{"query":{"match":{"msg":"  "}}}`, "*", false},
 		{"match phrase on keyword", `{"query":{"match_phrase":{"agent":"Mozilla"}}}`, `"agent":="Mozilla"`, false},
-		{"message filter matches a phrase", `{"query":{"bool":{"should":[{"match_phrase":{"_msg":"Bootstrap broker localhost:9092"}}],"minimum_should_match":1}}}`, `"_msg":i("Bootstrap broker localhost:9092")`, false},
-		{"negated message filter excludes a phrase", `{"query":{"bool":{"must_not":[{"bool":{"should":[{"match_phrase":{"_msg":"Bootstrap broker localhost:9092"}}],"minimum_should_match":1}}]}}}`, `NOT "_msg":i("Bootstrap broker localhost:9092")`, false},
+		{"message filter matches a phrase", `{"query":{"bool":{"should":[{"match_phrase":{"_msg":"Bootstrap broker localhost:9092"}}],"minimum_should_match":1}}}`, `"_msg":"Bootstrap broker localhost:9092"`, false},
+		{"negated message filter excludes a phrase", `{"query":{"bool":{"must_not":[{"bool":{"should":[{"match_phrase":{"_msg":"Bootstrap broker localhost:9092"}}],"minimum_should_match":1}}]}}}`, `NOT "_msg":"Bootstrap broker localhost:9092"`, false},
 		{"match phrase literal punctuation", `{"query":{"match_phrase":{"msg":"a.b(c)"}}}`, `"msg":="a.b(c)"`, false},
 		{"match phrase prefix", `{"query":{"match_phrase_prefix":{"msg":"foo ba"}}}`, `msg:~"foo ba[^ \"]*"`, false},
 		{"match bool prefix", `{"query":{"match_bool_prefix":{"msg":"foo ba"}}}`, `msg:~"foo" AND msg:~"ba[^ \"]*"`, false},
@@ -98,6 +97,11 @@ func TestTranslateMatchNone(t *testing.T) {
 		wantMatchNone bool
 		want          string
 	}{
+		{"empty term", `{"query":{"term":{"label":""}}}`, true, ""},
+		{"only empty", `{"query":{"terms":{"label":[""]}}}`, true, ""},
+		{"empty list", `{"query":{"terms":{"label":[]}}}`, true, ""},
+		{"empty phrase", `{"query":{"match_phrase":{"label":""}}}`, true, ""},
+		{"negated empty", `{"query":{"bool":{"must_not":{"term":{"label":""}}}}}`, false, "*"},
 		{"must match_none", `{"query":{"bool":{"must":[{"match_none":{}},{"term":{"a":"b"}}]}}}`, true, ""},
 		{"should match_none", `{"query":{"bool":{"should":[{"match_none":{}},{"term":{"a":"b"}}]}}}`, false, "a:b"},
 	}

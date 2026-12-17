@@ -1,0 +1,21 @@
+# Disposable candidate-only test. No ports are exposed to the host.
+services:
+  victorialogs:
+    cpus: 1
+    command: ["-storageDataPath=/victoria-logs-data", "-retentionPeriod=3650d", "-search.maxQueryDuration=30s"]
+  fault:
+    image: ${COMPOSE_PROJECT_NAME}-checks
+    entrypoint: ["node", "/tests/discover-deadline-proxy.mjs"]
+    command: []
+    depends_on: [victorialogs]
+    networks: [candidate]
+  adapter:
+    depends_on: [fault]
+    environment:
+      PROXY_VL_URL: http://fault:8080
+      PROXY_FIELD_CACHE_TTL: 1s
+  kibana-candidate:
+    environment:
+      ELASTICSEARCH_REQUESTTIMEOUT: "45000"
+      ELASTICSEARCH_SHARDTIMEOUT: "45000"
+      ELASTICSEARCH_HOSTS: '["http://fault:9200"]'

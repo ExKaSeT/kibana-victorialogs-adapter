@@ -3,6 +3,7 @@ package response
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -97,7 +98,17 @@ var metricAggKinds = map[string]bool{
 
 // ParseAggRows reads VL stats NDJSON into rows (counts arrive as strings).
 func ParseAggRows(r io.Reader) ([]AggRow, error) {
+	return parseAggRows(r, false)
+}
+
+// ParseNativeHistogramRows validates the mandatory columns of native _time buckets.
+func ParseNativeHistogramRows(r io.Reader) ([]AggRow, error) {
+	return parseAggRows(r, true)
+}
+
+func parseAggRows(r io.Reader, nativeHistogram bool) ([]AggRow, error) {
 	rows := []AggRow{}
+	var total int64
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, aggsScannerInitBuf), aggsScannerMaxBuf)
 	for scanner.Scan() {
@@ -109,7 +120,21 @@ func ParseAggRows(r io.Reader) ([]AggRow, error) {
 		if err := json.Unmarshal(line, &fields); err != nil {
 			return nil, err
 		}
-		rows = append(rows, AggRow{Fields: fields, Count: int64(toInt(fields[countField]))})
+		var count int64
+		if nativeHistogram {
+			var err error
+			count, err = nativeHistogramCount(line, fields)
+			if err != nil {
+				return nil, err
+			}
+			if count > math.MaxInt64-total {
+				return nil, fmt.Errorf("native histogram count overflow")
+			}
+			total += count
+		} else {
+			count = int64(toInt(fields[countField]))
+		}
+		rows = append(rows, AggRow{Fields: fields, Count: count})
 	}
 	return rows, scanner.Err()
 }
@@ -117,16 +142,53 @@ func ParseAggRows(r io.Reader) ([]AggRow, error) {
 // FormatAggsMulti assembles the ES aggregations object from per-bucket-path
 // stats results. Each bucket node reads rows from the query keyed by its own
 // group-by parts, filtered down by its ancestors' bucket keys.
-func FormatAggsMulti(results map[string][]AggRow, specs []AggSpecInfo) (ESAggregations, error) {
-	out := ESAggregations{}
-	for _, spec := range specs {
-		out[spec.Name] = formatAggNode(results, spec, nil, "", nil)
-	}
-	if err := dateHistogramError(out); err != nil {
+func FormatAggsMulti(ctx context.Context, results map[string][]AggRow, specs []AggSpecInfo) (ESAggregations, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	applyPipelineAggs(out, specs)
+	f := aggFormatter{ctx: ctx}
+	out := ESAggregations{}
+	for _, spec := range specs {
+		out[spec.Name] = f.formatAggNode(results, spec, nil, "", nil)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	formatErr := f.dateHistogramError(out)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if formatErr != nil {
+		return nil, formatErr
+	}
+	f.applyPipelineAggs(out, specs)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+// aggFormatter shares one cancellation checkpoint across grouping, expansion
+// and pipeline work. Poll the context in batches to keep hot loops inexpensive.
+type aggFormatter struct {
+	ctx   context.Context
+	steps uint
+	err   error
+}
+
+const aggContextBatch = 256
+
+func (f *aggFormatter) stopped() bool {
+	f.steps++
+	if f.err == nil && f.steps%aggContextBatch == 0 {
+		f.err = f.ctx.Err()
+	}
+	return f.err != nil
+}
+
+func (f *aggFormatter) stoppedNow() bool {
+	f.err = f.ctx.Err()
+	return f.err != nil
 }
 
 // discKey mirrors query.AggQuery.Key: group-by parts joined by ",", plus a
@@ -140,39 +202,45 @@ func discKey(parts []string, disc string) string {
 	return k
 }
 
-func formatAggNode(results map[string][]AggRow, spec AggSpecInfo, path []string, disc string, filter map[string]string) any {
+func (f *aggFormatter) formatAggNode(results map[string][]AggRow, spec AggSpecInfo, path []string, disc string, filter map[string]string) any {
+	if f.stopped() {
+		return nil
+	}
 	if metricAggKinds[spec.Kind] {
-		row := firstMatchingRow(results[discKey(path, disc)], filter)
-		return metricValue(spec, row)
+		row := f.firstMatchingRow(results[discKey(path, disc)], filter)
+		return f.metricValue(spec, row)
 	}
 	if supportedPipelineKinds[spec.Kind] {
 		// Pipeline aggs are computed in a post-pass over built buckets.
 		return nil
 	}
 	if isCondAggKind(spec.Kind) {
-		return formatCondBuckets(results, spec, path, filter)
+		return f.formatCondBuckets(results, spec, path, filter)
 	}
 	switch spec.Kind {
 	case "sampler":
-		return formatSamplerBucket(results, spec)
+		return f.formatSamplerBucket(results, spec)
 	case "global":
-		return formatGlobalBucket(results, spec, path)
+		return f.formatGlobalBucket(results, spec, path)
 	case "composite":
-		return formatComposite(results, spec, path, disc, filter)
+		return f.formatComposite(results, spec, path, disc, filter)
 	case "multi_terms":
-		return formatMultiTerms(results, spec, path, disc, filter)
+		return f.formatMultiTerms(results, spec, path, disc, filter)
 	}
 	parts := append(append([]string{}, path...), spec.GroupPart)
-	rows := matchingRows(results[discKey(parts, disc)], filter)
-	if spec.DateHistogram != nil {
-		return formatDateHistogram(results, spec, parts, disc, filter, rows)
+	rows := f.matchingRows(results[discKey(parts, disc)], filter)
+	if f.stopped() {
+		return nil
 	}
-	return bucketize(results, spec, parts, disc, filter, rows)
+	if spec.DateHistogram != nil {
+		return f.formatDateHistogram(results, spec, parts, disc, filter, rows)
+	}
+	return f.bucketize(results, spec, parts, disc, filter, rows)
 }
 
-func formatSamplerBucket(results map[string][]AggRow, spec AggSpecInfo) map[string]any {
+func (f *aggFormatter) formatSamplerBucket(results map[string][]AggRow, spec AggSpecInfo) map[string]any {
 	if spec.SampleGroupPart != "" {
-		return formatSharedSampler(results, spec)
+		return f.formatSharedSampler(results, spec)
 	}
 	var count int64
 	rows := results[discKey(nil, spec.GroupPart)]
@@ -181,28 +249,40 @@ func formatSamplerBucket(results map[string][]AggRow, spec AggSpecInfo) map[stri
 	}
 	out := map[string]any{"doc_count": count}
 	for _, child := range spec.SubAggs {
-		out[child.Name] = formatAggNode(results, child, nil, spec.GroupPart, nil)
+		if f.stopped() {
+			return nil
+		}
+		out[child.Name] = f.formatAggNode(results, child, nil, spec.GroupPart, nil)
 	}
 	return out
 }
 
-func formatSharedSampler(results map[string][]AggRow, spec AggSpecInfo) map[string]any {
+func (f *aggFormatter) formatSharedSampler(results map[string][]AggRow, spec AggSpecInfo) map[string]any {
 	rows := results[discKey([]string{spec.SampleGroupPart}, spec.GroupPart)]
 	var docCount int64
 	for _, row := range rows {
+		if f.stopped() {
+			return nil
+		}
 		docCount += row.Count
 	}
 	out := map[string]any{"doc_count": docCount}
 	for _, child := range spec.SubAggs {
+		if f.stopped() {
+			return nil
+		}
 		if child.Kind == aggKindValueCount {
 			valueCount := 0
 			for _, row := range rows {
+				if f.stopped() {
+					return nil
+				}
 				valueCount += toInt(row.Fields[child.Alias])
 			}
 			out[child.Name] = map[string]any{"value": valueCount}
 			continue
 		}
-		out[child.Name] = formatAggNode(results, child, nil, spec.GroupPart, nil)
+		out[child.Name] = f.formatAggNode(results, child, nil, spec.GroupPart, nil)
 	}
 	return out
 }
@@ -237,11 +317,14 @@ type aggBucketGroup struct {
 	numberKey   *big.Rat
 }
 
-func bucketize(results map[string][]AggRow, spec AggSpecInfo, parts []string, disc string, filter map[string]string, rows []AggRow) ESAggBuckets {
+func (f *aggFormatter) bucketize(results map[string][]AggRow, spec AggSpecInfo, parts []string, disc string, filter map[string]string, rows []AggRow) ESAggBuckets {
 	keyField := bucketKeyField(spec)
 	groups := map[string]*aggBucketGroup{}
 	order := []string{}
 	for _, row := range rows {
+		if f.stopped() {
+			return ESAggBuckets{}
+		}
 		value := row.Fields[keyField]
 		if spec.Kind == aggKindTerms && spec.Raw["missing"] == nil && (value == nil || value == "") {
 			continue
@@ -256,25 +339,34 @@ func bucketize(results map[string][]AggRow, spec AggSpecInfo, parts []string, di
 		}
 		g.count += row.Count
 	}
+	if f.stoppedNow() {
+		return ESAggBuckets{}
+	}
 	out := ESAggBuckets{}
 	if spec.Kind == aggKindTerms {
-		order = selectTerms(results, spec, groups, order, &out)
+		order = f.selectTerms(results, spec, groups, order, &out)
 	} else {
 		sortBucketGroups(spec, groups, order)
 	}
+	if f.stoppedNow() {
+		return ESAggBuckets{}
+	}
 	out.Buckets = make([]ESAggBucket, 0, len(order))
 	for _, raw := range order {
+		if f.stopped() {
+			return ESAggBuckets{}
+		}
 		g := groups[raw]
 		bucket := ESAggBucket{Key: g.key, KeyAsString: g.keyAsString, DocCount: g.count}
 		if len(spec.SubAggs) > 0 {
-			bucket.Aggs = childAggs(results, spec, parts, disc, filter, keyField, g)
+			bucket.Aggs = f.childAggs(results, spec, parts, disc, filter, keyField, g)
 		}
 		out.Buckets = append(out.Buckets, bucket)
 	}
 	return out
 }
 
-func childAggs(results map[string][]AggRow, spec AggSpecInfo, parts []string, disc string, filter map[string]string, keyField string, g *aggBucketGroup) ESAggregations {
+func (f *aggFormatter) childAggs(results map[string][]AggRow, spec AggSpecInfo, parts []string, disc string, filter map[string]string, keyField string, g *aggBucketGroup) ESAggregations {
 	childFilter := make(map[string]string, len(filter)+1)
 	for k, v := range filter {
 		childFilter[k] = v
@@ -283,6 +375,9 @@ func childAggs(results map[string][]AggRow, spec AggSpecInfo, parts []string, di
 
 	aggs := ESAggregations{}
 	for _, sub := range spec.SubAggs {
+		if f.stopped() {
+			return nil
+		}
 		if isPipelineAggKind(sub.Kind) {
 			continue // filled in by the pipeline post-pass
 		}
@@ -291,10 +386,10 @@ func childAggs(results map[string][]AggRow, spec AggSpecInfo, parts []string, di
 		}
 		if metricAggKinds[sub.Kind] {
 			// Metric children were computed as extra columns of this node's query.
-			aggs[sub.Name] = metricValue(sub, g.first)
+			aggs[sub.Name] = f.metricValue(sub, g.first)
 			continue
 		}
-		aggs[sub.Name] = formatAggNode(results, sub, parts, disc, childFilter)
+		aggs[sub.Name] = f.formatAggNode(results, sub, parts, disc, childFilter)
 	}
 	return aggs
 }
@@ -337,12 +432,15 @@ func bucketKeyField(spec AggSpecInfo) string {
 	return spec.Field
 }
 
-func matchingRows(rows []AggRow, filter map[string]string) []AggRow {
+func (f *aggFormatter) matchingRows(rows []AggRow, filter map[string]string) []AggRow {
 	if len(filter) == 0 {
 		return rows
 	}
 	out := make([]AggRow, 0, len(rows))
 	for _, row := range rows {
+		if f.stopped() {
+			return nil
+		}
 		if rowMatches(row, filter) {
 			out = append(out, row)
 		}
@@ -350,8 +448,11 @@ func matchingRows(rows []AggRow, filter map[string]string) []AggRow {
 	return out
 }
 
-func firstMatchingRow(rows []AggRow, filter map[string]string) map[string]any {
+func (f *aggFormatter) firstMatchingRow(rows []AggRow, filter map[string]string) map[string]any {
 	for _, row := range rows {
+		if f.stopped() {
+			return nil
+		}
 		if rowMatches(row, filter) {
 			return row.Fields
 		}
@@ -368,11 +469,14 @@ func rowMatches(row AggRow, filter map[string]string) bool {
 	return true
 }
 
-func metricValue(spec AggSpecInfo, row map[string]any) any {
+func (f *aggFormatter) metricValue(spec AggSpecInfo, row map[string]any) any {
 	switch spec.Kind {
 	case aggKindPercentiles:
 		values := make(map[string]any, len(spec.Percents))
 		for i, p := range spec.Percents {
+			if f.stopped() {
+				return nil
+			}
 			values[percentKey(p)] = floatOrNil(row, fmt.Sprintf("%s_p%d", spec.Alias, i))
 		}
 		return map[string]any{"values": values}
@@ -491,17 +595,27 @@ func toInt(v any) int {
 }
 
 // ParseTotalCount reads the single-row result of a VL `| stats count() as count`
-// pipeline and returns the matching-log total. Returns 0 for an empty result
-// (no matches). Used to report an accurate hits.total without fetching every row.
+// pipeline. Even no matches must produce an explicit zero. Read through EOF
+// so a truncated transport response cannot be mistaken for an exact total.
 func ParseTotalCount(r io.Reader) (int, error) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, aggsScannerInitBuf), aggsScannerMaxBuf)
-	if !scanner.Scan() {
-		return 0, scanner.Err()
+	var row struct {
+		Count json.Number `json:"count"`
 	}
-	var row map[string]any
-	if err := json.Unmarshal(bytes.TrimSpace(scanner.Bytes()), &row); err != nil {
+	if scanner.Scan() {
+		if err := json.Unmarshal(scanner.Bytes(), &row); err != nil {
+			return 0, fmt.Errorf("decode total count: %w", err)
+		}
+		if scanner.Scan() {
+			return 0, fmt.Errorf("multiple total count rows")
+		}
+	}
+	if err := scanner.Err(); err != nil {
 		return 0, err
 	}
-	return toInt(row[countField]), nil
+	count, err := strconv.Atoi(row.Count.String())
+	if err != nil || count < 0 {
+		return 0, fmt.Errorf("missing or invalid total count")
+	}
+	return count, nil
 }

@@ -34,7 +34,7 @@ func TestFormatAggsMulti_Terms(t *testing.T) {
 	}
 	specs := []AggSpecInfo{{Name: "byType", Kind: "terms", Field: "log_type", GroupPart: "log_type", Size: 10}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -60,7 +60,7 @@ func TestFormatAggsMulti_FieldStatsSampler(t *testing.T) {
 			{Count: 1, Fields: map[string]any{field: ""}},
 		},
 	}
-	aggs, err := FormatAggsMulti(results, []AggSpecInfo{{
+	aggs, err := FormatAggsMulti(t.Context(), results, []AggSpecInfo{{
 		Name: "sample", Kind: "sampler", GroupPart: scope,
 		SubAggs: []AggSpecInfo{
 			{Name: "sample_count", Kind: "value_count", Field: field, Alias: "__m0"},
@@ -87,7 +87,7 @@ func TestFormatAggsMulti_TermsSizeTruncates(t *testing.T) {
 	}
 	specs := []AggSpecInfo{{Name: "top", Kind: "terms", Field: "svc", GroupPart: "svc", Size: 2}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestFormatAggsMulti_DateHistogramSortedMillis(t *testing.T) {
 	}
 	specs := []AggSpecInfo{{Name: "chart", Kind: "date_histogram", Field: "@timestamp", GroupPart: "_time:1h"}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -143,7 +143,7 @@ func TestFormatAggsMulti_NestedWithMetrics(t *testing.T) {
 		},
 	}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestFormatAggsMulti_TopLevelPercentiles(t *testing.T) {
 	}
 	specs := []AggSpecInfo{{Name: "lat", Kind: "percentiles", Field: "duration", Alias: "__m0", Percents: []float64{50, 95}}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestFormatAggsMulti_TopLevelCardinality(t *testing.T) {
 	}
 	specs := []AggSpecInfo{{Name: "uniq", Kind: "cardinality", Field: "host", Alias: "__m0"}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestFormatAggsMulti_NonFiniteMetricIsNull(t *testing.T) {
 			{Name: "peak", Kind: "max", Field: "duration", Alias: "__m2"},
 		}}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestFormatAggsMulti_MissingMetricIsNull(t *testing.T) {
 	specs := []AggSpecInfo{{Name: "top", Kind: "terms", Field: "svc", GroupPart: "svc", Size: 10,
 		SubAggs: []AggSpecInfo{{Name: "mean", Kind: "avg", Field: "duration", Alias: "__m9"}}}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestFormatAggsMulti_FiltersCondBuckets(t *testing.T) {
 		CondLabels: []string{"errs", "warns"},
 	}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestFormatAggsMulti_StatsMetric(t *testing.T) {
 	}
 	specs := []AggSpecInfo{{Name: "s", Kind: "stats", Field: "dur", Alias: "__m0"}}
 
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}
@@ -414,7 +414,7 @@ func TestFormatAggsMulti_PipelineInTree(t *testing.T) {
 
 func mustFormat(t *testing.T, results map[string][]AggRow, specs []AggSpecInfo) ESAggregations {
 	t.Helper()
-	aggs, err := FormatAggsMulti(results, specs)
+	aggs, err := FormatAggsMulti(t.Context(), results, specs)
 	if err != nil {
 		t.Fatalf("FormatAggsMulti: %v", err)
 	}

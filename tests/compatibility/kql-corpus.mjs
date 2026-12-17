@@ -1,4 +1,8 @@
 // Request expressions, fixtures and assertions from Elasticsearch 104cb8651ae6.
+// Variant D preserves the original Elasticsearch corpus and changes only the
+// candidate expectation for the case-sensitive text match.
+export const candidateKqlIDs = { '20': { 'text_field: Bar': [] } };
+
 export const upstreamKql = [
   { file: "10_kql_basic_query.yml",
     mappings: {"date_field":"date","text_field":"text","keyword_field":"keyword","integer_field":"integer","double_field":"double"},

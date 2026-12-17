@@ -1,0 +1,11 @@
+services:
+  adapter-baseline:
+    image: kvl-r10-a:a22b446
+    environment: &labels
+      PROXY_STREAM_FIELDS: app
+      PROXY_FIELD_CACHE_TTL: 1h
+  adapter:
+    environment: *labels
+  checks:
+    volumes:
+      - ../tests/compatibility/discover-r10.mjs:/tests/discover-r10.mjs:ro

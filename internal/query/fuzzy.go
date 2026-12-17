@@ -1,6 +1,9 @@
 package query
 
-import "fmt"
+import (
+	"fmt"
+	"regexp"
+)
 
 type FuzzyNode struct {
 	Field string
@@ -19,5 +22,5 @@ func (h *FuzzyHandler) Translate(node ASTNode) (string, error) {
 		return "", fmt.Errorf("fuzzy handler: wrong node type")
 	}
 	// LogsQL has no native fuzzy; approximate with regex contains.
-	return fmt.Sprintf(`%s:~"%s"`, h.keywordAliases.source(n.Field), n.Value), nil
+	return vlPhrase(h.keywordAliases.source(n.Field), regexp.QuoteMeta(n.Value)), nil
 }

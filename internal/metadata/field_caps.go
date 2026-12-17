@@ -1,14 +1,13 @@
 package metadata
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
-
-	"example.com/kibana-victorialogs-adapter/internal/logfields"
 )
 
 const (
@@ -17,7 +16,7 @@ const (
 )
 
 // _time is advertised as @timestamp. The other fields are adapter metadata.
-var internalVLFields = map[string]bool{"_id": true, "_stream": true, "_stream_id": true, vlTimeField: true, logfields.EmptyFields: true}
+var internalVLFields = map[string]bool{"_id": true, "_stream": true, "_stream_id": true, vlTimeField: true}
 
 type fieldCapability struct {
 	Type                 string   `json:"type"`
@@ -36,7 +35,10 @@ func (r *Registry) fieldCaps(w http.ResponseWriter, req *http.Request) error {
 	}
 	selector := metadataIndexSelector(req.URL.Path, "/_field_caps")
 	mappings := r.declaredMappings(selector)
-	fieldsByIndex := r.LogFields(selector, mappings)
+	fieldsByIndex, err := r.LogFields(req.Context(), selector, mappings)
+	if err != nil {
+		return err
+	}
 	indices := make([]string, 0, len(fieldsByIndex))
 	caps := make(map[string]map[string]fieldCapability)
 	for index, definitions := range fieldsByIndex {
@@ -76,7 +78,7 @@ func (r *Registry) unmappedStreams(selector string, mappings map[string]json.Raw
 }
 
 // LogFields resolves the field definitions used by both discovery and search.
-func (r *Registry) LogFields(selector string, mappings map[string]json.RawMessage) map[string]map[string]MappingField {
+func (r *Registry) LogFields(ctx context.Context, selector string, mappings map[string]json.RawMessage) (map[string]map[string]MappingField, error) {
 	result := make(map[string]map[string]MappingField, len(mappings))
 	for index, raw := range mappings {
 		result[index] = ParseMappingFields(raw)
@@ -84,13 +86,17 @@ func (r *Registry) LogFields(selector string, mappings map[string]json.RawMessag
 	if r != nil {
 		if streams := r.unmappedStreams(selector, mappings); len(streams) > 0 {
 			fields := make(map[string]MappingField)
-			flattenMappingFields(fields, "", "", r.inferredProperties())
+			properties, err := r.inferredProperties(ctx)
+			if err != nil {
+				return nil, err
+			}
+			flattenMappingFields(fields, "", "", properties)
 			for _, index := range streams {
 				result[index] = fields
 			}
 		}
 	}
-	return result
+	return result, nil
 }
 
 func addFieldCaps(caps map[string]map[string]fieldCapability, index string, fields map[string]MappingField, selector string) {

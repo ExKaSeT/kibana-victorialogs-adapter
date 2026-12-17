@@ -1,0 +1,11 @@
+services:
+  adapter-baseline:
+    image: ${COMPAT_BASELINE_IMAGE:-kvl-r09-before:10e8b47}
+    environment: &labels
+      PROXY_STREAM_FIELDS: app
+      PROXY_FIELD_CACHE_TTL: 1h
+  adapter:
+    environment: *labels
+  checks:
+    volumes:
+      - ../tests/compatibility/discover-r09.mjs:/tests/discover-r09.mjs:ro

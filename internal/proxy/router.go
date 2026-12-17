@@ -45,8 +45,14 @@ func NewPathClassifier() *PathClassifier {
 func (c *PathClassifier) Classify(r *http.Request) RouteType {
 	path := r.URL.Path
 
-	if isSavedObject(path) {
+	// Keep service-index searches on the saved-object route. Root scroll
+	// opens and explicit continuation/clear endpoints still require rejection.
+	if isSavedObject(path) && !isLegacyScrollEndpoint(path) &&
+		(path != "/_search" || !r.URL.Query().Has("scroll")) {
 		return RouteSavedObject
+	}
+	if isLegacyScrollRequest(r) {
+		return RouteLogQuery
 	}
 	if strings.HasPrefix(path, "/_security") {
 		return RouteSecurity
@@ -70,6 +76,32 @@ func (c *PathClassifier) Classify(r *http.Request) RouteType {
 		return RouteMetadata
 	}
 	return RouteDefault
+}
+
+func isLegacyScrollRequest(r *http.Request) bool {
+	path := r.URL.Path
+	if isLegacyScrollEndpoint(path) {
+		return true
+	}
+	return r.URL.Query().Has("scroll") && (strings.HasSuffix(path, "/_search") ||
+		strings.HasSuffix(path, "/_async_search") || isMSearch(path))
+}
+
+func isLegacyScrollEndpoint(path string) bool {
+	const endpoint = "/_search/scroll"
+	if path == endpoint || strings.HasPrefix(path, endpoint+"/") {
+		return true
+	}
+	// Also recognize the former index-scoped continuation route.
+	_, rest, ok := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	return ok && ("/"+rest == endpoint || strings.HasPrefix("/"+rest, endpoint+"/"))
+}
+
+func requestLogPath(path string) string {
+	if isLegacyScrollEndpoint(path) {
+		return "/_search/scroll"
+	}
+	return path
 }
 
 func isSavedObject(path string) bool {
@@ -103,7 +135,6 @@ func isLogQuery(path string, method string) bool {
 	}
 	return strings.HasSuffix(path, "/_search") ||
 		strings.HasSuffix(path, "/_msearch") ||
-		strings.HasSuffix(path, "/_search/scroll") ||
 		strings.HasSuffix(path, "/_async_search")
 }
 

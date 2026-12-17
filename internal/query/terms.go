@@ -26,31 +26,19 @@ func (h *TermsHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("terms handler: wrong node type")
 	}
-	if len(n.Values) == 0 {
-		return matchAllLogsQL, nil
-	}
 	quoted := make([]string, 0, len(n.Values))
-	includesEmpty := false
 	for _, v := range n.Values {
 		if v == "" {
-			includesEmpty = true
 			continue
 		}
 		quoted = append(quoted, strconv.Quote(v))
 	}
 	source := h.keywordAliases.source(n.Field)
 	if len(quoted) == 0 {
-		return emptyValue(source), nil
+		return "", ErrMatchNone
 	}
-	field := source
-	if !bareTerm.MatchString(field) {
-		field = strconv.Quote(field)
-	}
-	in := fmt.Sprintf("%s:in(%s)", field, strings.Join(quoted, ","))
-	if includesEmpty {
-		return "(" + in + " OR " + emptyValue(source) + ")", nil
-	}
-	return in, nil
+	field := FormatField(source)
+	return fmt.Sprintf("%s:in(%s)", field, strings.Join(quoted, ",")), nil
 }
 
 // MatchNoneNode is the ES "match_none" query: matches no documents. The proxy

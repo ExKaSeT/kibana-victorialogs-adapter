@@ -66,7 +66,7 @@ func AccessLog(logger *slog.Logger) func(http.Handler) http.Handler {
 			logger.Info("request",
 				"rid", RequestIDFrom(r.Context()),
 				"method", r.Method,
-				"path", r.URL.Path,
+				"path", requestLogPath(r.URL.Path),
 				"status", rec.status,
 				"duration_ms", time.Since(start).Milliseconds(),
 			)

@@ -22,15 +22,18 @@ var reductionPipelines = map[string]bool{
 
 // applyPipelineSeries computes per-position pipeline values over a series.
 // Positions with no defined value (e.g. the first derivative) are 0.
-func applyPipelineSeries(spec PipeSpec, series []float64) []float64 {
+func (f *aggFormatter) applyPipelineSeries(spec PipeSpec, series []float64) []float64 {
 	out := make([]float64, len(series))
 	for i := range series {
-		out[i] = windowedAt(spec, series, i)
+		if f.stopped() {
+			return nil
+		}
+		out[i] = f.windowedAt(spec, series, i)
 	}
 	return out
 }
 
-func windowedAt(spec PipeSpec, series []float64, idx int) float64 {
+func (f *aggFormatter) windowedAt(spec PipeSpec, series []float64, idx int) float64 {
 	switch spec.Kind {
 	case "derivative":
 		if idx == 0 {
@@ -55,71 +58,76 @@ func windowedAt(spec PipeSpec, series []float64, idx int) float64 {
 		if start < 0 {
 			start = 0
 		}
-		return mean(series[start : idx+1])
+		return f.mean(series[start : idx+1])
 	case "cumulative_sum":
-		var s float64
-		for i := 0; i <= idx; i++ {
-			s += series[i]
-		}
-		return s
+		return f.sum(series[:idx+1])
 	}
 	return 0
 }
 
 // reducePipeline applies a cross-bucket reduction, returning a single value (or
 // object for stats/percentiles variants).
-func reducePipeline(spec PipeSpec, series []float64) any {
+func (f *aggFormatter) reducePipeline(spec PipeSpec, series []float64) any {
 	if len(series) == 0 {
 		return nil
 	}
 	switch spec.Kind {
 	case "avg_bucket":
-		return mean(series)
+		return f.mean(series)
 	case "sum_bucket":
-		return sum(series)
+		return f.sum(series)
 	case "min_bucket":
-		return minVal(series)
+		return f.minVal(series)
 	case "max_bucket":
-		return maxVal(series)
+		return f.maxVal(series)
 	case "stats_bucket", "extended_stats_bucket":
-		return statsObject(spec.Kind, series)
+		return f.statsObject(spec.Kind, series)
 	case "percentiles_bucket":
 		return map[string]any{"values": map[string]any{}}
 	}
 	return nil
 }
 
-func statsObject(kind string, series []float64) map[string]any {
+func (f *aggFormatter) statsObject(kind string, series []float64) map[string]any {
 	out := map[string]any{
 		"count": len(series),
-		"min":   minVal(series),
-		"max":   maxVal(series),
-		"avg":   mean(series),
-		"sum":   sum(series),
+		"min":   f.minVal(series),
+		"max":   f.maxVal(series),
+		"avg":   f.mean(series),
+		"sum":   f.sum(series),
 	}
 	if kind == "extended_stats_bucket" {
-		out["std_deviation"] = stdDev(series)
+		out["std_deviation"] = f.stdDev(series)
 	}
 	return out
 }
 
 // applyPipelineAggs walks the built aggregations tree and fills in pipeline aggs
 // from their siblings' already-computed bucket values.
-func applyPipelineAggs(out ESAggregations, specs []AggSpecInfo) {
+func (f *aggFormatter) applyPipelineAggs(out ESAggregations, specs []AggSpecInfo) {
 	for _, spec := range specs {
-		recursePipeline(out, spec)
+		if f.stopped() {
+			return
+		}
+		f.recursePipeline(out, spec)
 	}
 }
 
 // recursePipeline processes one agg node: applies its pipeline children to its
 // buckets, then descends into each bucket's child aggs.
-func recursePipeline(parent map[string]any, spec AggSpecInfo) {
-	buckets := pipelineBuckets(parent[spec.Name])
+func (f *aggFormatter) recursePipeline(parent map[string]any, spec AggSpecInfo) {
+	if f.stopped() || len(spec.SubAggs) == 0 {
+		return
+	}
+	buckets := f.pipelineBuckets(parent[spec.Name])
 	if buckets != nil {
-		applyPipelines(buckets, spec.SubAggs)
+		f.applyPipelines(buckets, spec.SubAggs)
 		for _, b := range buckets {
+			if f.stopped() {
+				return
+			}
 			for _, sub := range spec.SubAggs {
-				recursePipeline(b, sub)
+				f.recursePipeline(b, sub)
 			}
 		}
 	}
@@ -128,11 +136,14 @@ func recursePipeline(parent map[string]any, spec AggSpecInfo) {
 // pipelineBuckets extracts a mutable view of a node's buckets (each a sibling
 // map). Both ESAggBuckets and the map-based cond/composite shapes are handled;
 // their bucket slices share storage, so writes flow back to the response.
-func pipelineBuckets(node any) []map[string]any {
+func (f *aggFormatter) pipelineBuckets(node any) []map[string]any {
 	switch t := node.(type) {
 	case ESAggBuckets:
 		out := make([]map[string]any, len(t.Buckets))
 		for i := range t.Buckets {
+			if f.stopped() {
+				return nil
+			}
 			if t.Buckets[i].Aggs == nil {
 				t.Buckets[i].Aggs = ESAggregations{}
 			}
@@ -143,6 +154,9 @@ func pipelineBuckets(node any) []map[string]any {
 		if arr, ok := t["buckets"].([]any); ok {
 			out := make([]map[string]any, 0, len(arr))
 			for _, b := range arr {
+				if f.stopped() {
+					return nil
+				}
 				if m, ok := b.(map[string]any); ok {
 					out = append(out, m)
 				}
@@ -155,8 +169,11 @@ func pipelineBuckets(node any) []map[string]any {
 
 // applyPipelines evaluates every pipeline child against the sibling values in
 // these buckets.
-func applyPipelines(buckets []map[string]any, subAggs []AggSpecInfo) {
+func (f *aggFormatter) applyPipelines(buckets []map[string]any, subAggs []AggSpecInfo) {
 	for _, sub := range subAggs {
+		if f.stopped() {
+			return
+		}
 		if !isPipelineAggKind(sub.Kind) {
 			continue
 		}
@@ -166,16 +183,25 @@ func applyPipelines(buckets []map[string]any, subAggs []AggSpecInfo) {
 			// leaves the order and size as VL returned them (documented).
 			continue
 		}
-		series := siblingSeriesMaps(buckets, spec.BucketsPath)
+		series := f.siblingSeriesMaps(buckets, spec.BucketsPath)
+		if f.stopped() {
+			return
+		}
 		if reductionPipelines[sub.Kind] {
-			val := reducePipeline(spec, series)
+			val := f.reducePipeline(spec, series)
 			for _, b := range buckets {
+				if f.stopped() {
+					return
+				}
 				b[sub.Name] = map[string]any{"value": val}
 			}
 			continue
 		}
-		values := applyPipelineSeries(spec, series)
+		values := f.applyPipelineSeries(spec, series)
 		for i, b := range buckets {
+			if f.stopped() {
+				return
+			}
 			b[sub.Name] = map[string]any{"value": values[i]}
 		}
 	}
@@ -192,9 +218,12 @@ func pipeSpecFrom(spec AggSpecInfo) PipeSpec {
 }
 
 // siblingSeriesMaps reads the named sibling's value across each bucket map.
-func siblingSeriesMaps(buckets []map[string]any, name string) []float64 {
+func (f *aggFormatter) siblingSeriesMaps(buckets []map[string]any, name string) []float64 {
 	out := make([]float64, len(buckets))
 	for i, b := range buckets {
+		if f.stopped() {
+			return nil
+		}
 		out[i] = bucketValueMap(b, name)
 	}
 	return out
@@ -229,27 +258,33 @@ func valueOf(v any) float64 {
 	return 0
 }
 
-func mean(s []float64) float64 {
+func (f *aggFormatter) mean(s []float64) float64 {
 	if len(s) == 0 {
 		return 0
 	}
-	return sum(s) / float64(len(s))
+	return f.sum(s) / float64(len(s))
 }
 
-func sum(s []float64) float64 {
+func (f *aggFormatter) sum(s []float64) float64 {
 	var t float64
-	for _, v := range s {
+	for i, v := range s {
+		if i%aggContextBatch == aggContextBatch-1 && f.stoppedNow() {
+			return 0
+		}
 		t += v
 	}
 	return t
 }
 
-func minVal(s []float64) float64 {
+func (f *aggFormatter) minVal(s []float64) float64 {
 	if len(s) == 0 {
 		return 0
 	}
 	m := s[0]
-	for _, v := range s[1:] {
+	for i, v := range s[1:] {
+		if i%aggContextBatch == aggContextBatch-1 && f.stoppedNow() {
+			return 0
+		}
 		if v < m {
 			m = v
 		}
@@ -257,12 +292,15 @@ func minVal(s []float64) float64 {
 	return m
 }
 
-func maxVal(s []float64) float64 {
+func (f *aggFormatter) maxVal(s []float64) float64 {
 	if len(s) == 0 {
 		return 0
 	}
 	m := s[0]
-	for _, v := range s[1:] {
+	for i, v := range s[1:] {
+		if i%aggContextBatch == aggContextBatch-1 && f.stoppedNow() {
+			return 0
+		}
 		if v > m {
 			m = v
 		}
@@ -270,13 +308,16 @@ func maxVal(s []float64) float64 {
 	return m
 }
 
-func stdDev(s []float64) float64 {
+func (f *aggFormatter) stdDev(s []float64) float64 {
 	if len(s) < 2 {
 		return 0
 	}
-	m := mean(s)
+	m := f.mean(s)
 	var ss float64
-	for _, v := range s {
+	for i, v := range s {
+		if i%aggContextBatch == aggContextBatch-1 && f.stoppedNow() {
+			return 0
+		}
 		ss += (v - m) * (v - m)
 	}
 	return math.Sqrt(ss / float64(len(s)))

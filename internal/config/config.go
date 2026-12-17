@@ -22,8 +22,6 @@ const (
 	defaultLogLevel      = "info"
 	defaultLogFormat     = "json"
 	defaultBoltPath      = "./var/savedobjects.db"
-	defaultScrollTTL     = time.Minute
-	defaultStreamThresh  = 1000
 	// defaultESVersion is the reported Elasticsearch version; Kibana rejects a
 	// backend whose major differs from its own or whose minor is ahead.
 	defaultESVersion = "8.19.25"
@@ -46,9 +44,6 @@ type Config struct {
 
 // SearchConfig tunes log-query behavior.
 type SearchConfig struct {
-	// StreamThreshold streams _search responses when the requested size is at
-	// least this value; 0 disables streaming.
-	StreamThreshold int
 	// StreamFields are log fields already present in VictoriaLogs stream labels.
 	StreamFields []string
 }
@@ -85,8 +80,7 @@ type LoggingConfig struct {
 }
 
 type SavedObjectsConfig struct {
-	BoltPath  string
-	ScrollTTL time.Duration
+	BoltPath string
 }
 
 func (c *Config) Validate() error {
@@ -113,12 +107,6 @@ func (c *Config) Validate() error {
 	}
 	if c.SavedObjects.BoltPath == "" {
 		return fmt.Errorf("savedobjects.bolt_path is required")
-	}
-	if c.SavedObjects.ScrollTTL <= 0 {
-		return fmt.Errorf("savedobjects.scroll_ttl must be > 0")
-	}
-	if c.Search.StreamThreshold < 0 {
-		return fmt.Errorf("search.stream_threshold must be >= 0")
 	}
 	for _, field := range c.Search.StreamFields {
 		if err := validateStreamField(field); err != nil {
@@ -202,8 +190,7 @@ func defaults() *Config {
 		Backends:     BackendsConfig{VictoriaLogs: BackendConfig{URL: defaultVLURL}},
 		FieldCache:   FieldCacheConfig{TTL: defaultFieldCacheTTL, MaxEntries: defaultFieldCacheMax},
 		Logging:      LoggingConfig{Level: defaultLogLevel, Format: defaultLogFormat},
-		SavedObjects: SavedObjectsConfig{BoltPath: defaultBoltPath, ScrollTTL: defaultScrollTTL},
-		Search:       SearchConfig{StreamThreshold: defaultStreamThresh},
+		SavedObjects: SavedObjectsConfig{BoltPath: defaultBoltPath},
 		ESVersion:    defaultESVersion,
 	}
 }
@@ -217,8 +204,6 @@ func applyEnvOverrides(cfg *Config) {
 	setStringEnv("PROXY_LOG_LEVEL", &cfg.Logging.Level)
 	setStringEnv("PROXY_LOG_FORMAT", &cfg.Logging.Format)
 	setStringEnv("PROXY_BOLT_PATH", &cfg.SavedObjects.BoltPath)
-	setDurationEnv("PROXY_SCROLL_TTL", &cfg.SavedObjects.ScrollTTL)
-	setIntEnv("PROXY_STREAM_THRESHOLD", &cfg.Search.StreamThreshold)
 	setStringEnv("PROXY_ES_VERSION", &cfg.ESVersion)
 	if rules := parseTenantsEnv(os.Getenv("PROXY_TENANTS")); rules != nil {
 		cfg.Tenants = rules

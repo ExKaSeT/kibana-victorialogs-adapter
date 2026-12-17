@@ -10,6 +10,7 @@ type streamCondition struct {
 	label  string
 	values []string
 	useIn  bool
+	negate bool
 }
 
 func exactStreamScalar(value any) bool {
@@ -67,6 +68,22 @@ func takeStreamConditions(node ASTNode, labels map[string]string, out *[]streamC
 			n.Should = []ASTNode{&MatchAllNode{}}
 		}
 	}
+	if n.DisablePureNegative && len(n.Must)+len(n.Filter)+len(n.Should) == 0 {
+		return n
+	}
+	remaining := n.MustNot[:0]
+	for _, child := range n.MustNot {
+		condition, ok := exactStreamCondition(child, labels)
+		if !ok || len(condition.values) < 2 {
+			remaining = append(remaining, child)
+			continue
+		}
+		// All operands are nonempty. Like NOT exact, not_in retains a
+		// missing label. Never lift a negation through an optional branch.
+		condition.negate = true
+		*out = append(*out, condition)
+	}
+	n.MustNot = remaining
 	return n
 }
 
@@ -140,7 +157,9 @@ func renderStreamConditions(conditions []streamCondition) string {
 		for _, value := range condition.values {
 			values = append(values, strconv.Quote(value))
 		}
-		if condition.useIn {
+		if condition.negate {
+			parts = append(parts, label+" not_in ("+strings.Join(values, ",")+")")
+		} else if condition.useIn {
 			parts = append(parts, label+" in ("+strings.Join(values, ",")+")")
 		} else {
 			parts = append(parts, label+"="+values[0])

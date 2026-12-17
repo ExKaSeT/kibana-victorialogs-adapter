@@ -1,0 +1,14 @@
+# Disposable R23 candidate stack. All ports remain inside Compose networks.
+services:
+  victorialogs:
+    cpus: 2
+    mem_limit: 2g
+  adapter:
+    cpus: 1
+    mem_limit: 512m
+    environment:
+      GOMEMLIMIT: 256MiB
+      PROXY_FIELD_CACHE_TTL: 1h
+  checks:
+    cpus: 1
+    mem_limit: 512m

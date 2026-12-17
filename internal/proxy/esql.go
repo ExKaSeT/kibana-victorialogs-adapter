@@ -37,7 +37,12 @@ func (p *Proxy) handleESQL(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(tenant.NewContext(r.Context(), t))
 	}
 	mappings := p.logIndexMappings(index)
-	fieldTypes := logFieldTypes(p.metadata.LogFields(index, mappings))
+	fieldsByIndex, err := p.metadata.LogFields(r.Context(), index, mappings)
+	if err != nil {
+		p.writeSearchFailure(w, r, err)
+		return
+	}
+	fieldTypes := logFieldTypes(fieldsByIndex)
 	if len(mappings) == 0 && fieldTypes["@timestamp"] == "" {
 		fieldTypes["@timestamp"] = "date"
 	}

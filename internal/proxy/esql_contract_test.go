@@ -101,7 +101,7 @@ func TestESQLMatchWithColdFieldCacheUsesWholeTerms(t *testing.T) {
 		`{"query":"FROM logs | STATS SUM(value)","filter":{"bool":{"filter":[{"match":{"test":"value12"}}]}}}`,
 	))
 	p.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || len(vl.queries) != 1 || !strings.Contains(vl.queries[0], `"test":i("value12")`) {
+	if rec.Code != http.StatusOK || len(vl.queries) != 1 || !strings.Contains(vl.queries[0], `"test":"value12"`) {
 		t.Fatalf("unexpected response: %d %s, VictoriaLogs calls %v", rec.Code, rec.Body.String(), vl.queries)
 	}
 }

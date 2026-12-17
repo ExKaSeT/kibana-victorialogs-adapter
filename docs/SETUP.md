@@ -14,10 +14,8 @@ The adapter reads environment variables at startup. Copy the example to your dep
 | `PROXY_BOLT_PATH` | `./var/savedobjects.db` | Database path. The Docker image uses `/data/savedobjects.db`. |
 | `PROXY_LISTEN_ADDR`, `PROXY_PORT` | `0.0.0.0`, `9200` | Listener address and port |
 | `PROXY_LOG_LEVEL`, `PROXY_LOG_FORMAT` | `info`, `json` | `debug`/`info`/`warn`/`error` and `json` or `text` |
-| `PROXY_SCROLL_TTL` | `1m` | Scroll context TTL |
 | `PROXY_FIELD_CACHE_TTL` | `5m` | How long a successful field list stays fresh. Use a positive duration such as `30s` or `5m`. |
 | `PROXY_FIELD_CACHE_MAX` | `1000` | Maximum discovered field names stored in the adapter cache. |
-| `PROXY_STREAM_THRESHOLD` | `1000` | Minimum requested `size` for eligible plain search responses to stream to the client. `0` disables response streaming. |
 | `PROXY_STREAM_FIELDS` | Unset | Comma-separated names of existing VictoriaLogs stream labels. Exposes discovered fields as `keyword` and enables selectors for eligible exact filters. [Enable stream fields](#stream-fields) |
 | `PROXY_TENANTS` | Unset | Optional index-pattern to tenant rules |
 
@@ -33,7 +31,7 @@ For several logical tenants on that VictoriaLogs endpoint, set `PROXY_TENANTS` t
 
 ### Field discovery cache
 
-The first request that needs inferred fields waits for a shared `/select/logsql/field_names?query=*` request. Discovery uses the default VictoriaLogs tenant and spans the full retention period. `PROXY_FIELD_CACHE_MAX` caps the list kept by the adapter after VictoriaLogs responds.
+The first request that needs inferred fields waits for a shared `/select/logsql/field_names?query=*` request. Each waiter observes its request context. Shared discovery continues under its own 10-second HTTP timeout when a waiter cancels or reaches its search deadline. Discovery uses the default VictoriaLogs tenant and spans the full retention period. `PROXY_FIELD_CACHE_MAX` caps the list kept by the adapter after VictoriaLogs responds.
 
 After `PROXY_FIELD_CACHE_TTL` expires, the next request starts a background refresh and uses the last successful list. Idle adapters wait for the next request. Newly ingested field names become available after the refresh completes. Empty successful lists are cached. On failure, a warm cache keeps serving its last list and retries on a later request after the shorter of 10 seconds and the TTL.
 
@@ -64,10 +62,6 @@ Before enabling the setting, check old time windows as well as current logs for 
 For discovered fields, the automatic mapping exposes the primary field as `keyword`. Eligible required exact filters on either `app` or the virtual `app.keyword` can use the same stream selector. In a tenant-routed deployment, automatic mapping uses the adapter’s default VictoriaLogs field cache. A field present only in a routed tenant follows ordinary translation when the cache has not discovered its name.
 
 After restarting the adapter, refresh the Data View field list so Kibana sees the automatic `keyword` mapping. To disable the setting, remove the variable, restart the adapter, and refresh the field list again. [Search behavior](API.md#stream-fields)
-
-### Search response streaming
-
-`PROXY_STREAM_THRESHOLD` controls how an eligible large indexed `_search` response is sent to Kibana. It is independent of VictoriaLogs stream selectors and the time-sorted Discover paging path. [Search eligibility](API.md#search-apis)
 
 ## Persistent storage
 
@@ -101,6 +95,12 @@ In Stack Management, create a data view for your log index pattern and select `@
 
 Keep the document table sorted by `@timestamp` using **New–Old** or **Old–New**. Discover sends the `_doc` tie-breaker and uses `search_after` for **Load more** in both directions. Sorting the table by another column returns an error naming the field. Restore the `@timestamp` sort to show the rows again. [Supported search options](API.md#search-apis)
 
-Use a logical mapping when KQL or Lens needs explicit types such as `date`, `long`, or `double`. Dynamic field discovery primarily reports field names with fallback types. When you need to distinguish an explicit empty string from a missing field, include the reserved `_kvl_empty_fields` metadata at ingestion. See the [API reference](API.md) for mapping and ingest examples.
+Use a logical mapping when KQL or Lens needs explicit types such as `date`, `long`, or `double`. Dynamic field discovery primarily reports field names with fallback types. Empty strings are treated as missing. [Empty string filters](API.md#empty-keyword-strings) See the [API reference](API.md) for mapping and ingest examples.
 
 For network access across a trust boundary, configure TLS and authorization on the reverse proxy, including access to the backup endpoint. See [Security](../SECURITY.md).
+Set the caller's transport deadline above the [search timeout](API.md).
+Allow time for network transit and error delivery through any reverse proxy.
+Without an explicit search timeout or incoming deadline, cancellation and
+VictoriaLogs limits still apply. Check that Discover shows a timeout once
+before increasing server limits.
+

@@ -77,14 +77,16 @@ paths:
         Supports size and bounded paging by @timestamp followed by _doc with search_after.
         Unsupported hit sorts, nonzero offsets, and collapse return HTTP 400.
         from + size is limited to 10000. A cursor requires from=0 and one value
-        per sort key. Plain hit requests may stream at PROXY_STREAM_THRESHOLD.
+        per sort key. Legacy Scroll returns 400 unsupported_feature. Search responses are buffered.
       parameters:
+        - $ref: '#/components/parameters/SearchBudget'
         - $ref: '#/components/parameters/Index'
       requestBody:
         $ref: '#/components/requestBodies/SearchBody'
       responses:
         '200': { $ref: '#/components/responses/SearchOK' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '500': { $ref: '#/components/responses/SearchTimeout' }
         '502': { $ref: '#/components/responses/BadGateway' }
   /_msearch:
     post:
@@ -95,6 +97,10 @@ paths:
         An empty header uses the default logs selector. Items may target
         different tenants of one VictoriaLogs instance. An item spanning
         multiple tenants receives an independent HTTP 400 error in its result.
+        Scroll options in items are rejected independently; a scroll URL parameter
+        rejects the whole batch with HTTP 400 unsupported_feature.
+      parameters:
+        - $ref: '#/components/parameters/SearchBudget'
       requestBody:
         $ref: '#/components/requestBodies/MultiSearchBody'
       responses:
@@ -105,15 +111,21 @@ paths:
       tags: [Search]
       summary: Root search (saved-object PIT search)
       x-proxy-support: savedobjects
+      x-proxy-notes: A scroll URL parameter returns 400 unsupported_feature.
       responses:
         '200': { $ref: '#/components/responses/SearchOK' }
+        '400': { $ref: '#/components/responses/BadRequest' }
   /{index}/_msearch:
     post:
       tags: [Search]
       summary: Multi-search (NDJSON header/body pairs)
       x-proxy-support: translated
-      x-proxy-notes: Each pair reuses indexed search execution. The URL index is the fallback for headers without an index.
+      x-proxy-notes: >
+        Each pair reuses indexed search execution. The URL index is the fallback
+        for headers without an index. Scroll options in items are rejected
+        independently; a scroll URL parameter rejects the whole batch.
       parameters:
+        - $ref: '#/components/parameters/SearchBudget'
         - $ref: '#/components/parameters/Index'
       requestBody:
         $ref: '#/components/requestBodies/MultiSearchBody'
@@ -125,11 +137,15 @@ paths:
       tags: [Search]
       summary: Async search (returned synchronously, wrapped)
       x-proxy-support: translated
-      x-proxy-notes: Executes synchronously and returns a completed envelope. The adapter does not retain the result for retrieval.
+      x-proxy-notes: Executes synchronously and returns a completed envelope. The adapter does not retain the result for retrieval. A scroll parameter returns 400 unsupported_feature.
       parameters:
+        - $ref: '#/components/parameters/SearchBudget'
         - $ref: '#/components/parameters/Index'
       responses:
         '200': { description: Async envelope wrapping an ES search response. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '500': { $ref: '#/components/responses/SearchTimeout' }
+        '502': { $ref: '#/components/responses/BadGateway' }
   /_async_search/{id}:
     parameters:
       - name: id
@@ -149,13 +165,54 @@ paths:
       responses:
         '200': { description: '{ "acknowledged": true }' }
   /_search/scroll:
+    get:
+      tags: [Search]
+      summary: Legacy Scroll (unsupported)
+      x-proxy-support: unsupported
+      x-proxy-notes: Always rejected, including indexed variants and IDs in the request body or URL.
+      responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
     post:
       tags: [Search]
-      summary: Scroll continuation
-      x-proxy-support: translated
-      x-proxy-notes: Scroll contexts expire after PROXY_SCROLL_TTL (default 1m).
+      summary: Legacy Scroll (unsupported)
+      x-proxy-support: unsupported
+      x-proxy-notes: Always rejected, including indexed variants and IDs in the request body or URL.
       responses:
-        '200': { $ref: '#/components/responses/SearchOK' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+    delete:
+      tags: [Search]
+      summary: Clear Legacy Scroll (unsupported)
+      x-proxy-support: unsupported
+      x-proxy-notes: Always rejected, including indexed variants and IDs in the request body or URL.
+      responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
+  /_search/scroll/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Search]
+      summary: Legacy Scroll (unsupported)
+      x-proxy-support: unsupported
+      x-proxy-notes: Always rejected, including indexed variants and IDs in the request body or URL.
+      responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
+    post:
+      tags: [Search]
+      summary: Legacy Scroll (unsupported)
+      x-proxy-support: unsupported
+      x-proxy-notes: Always rejected, including indexed variants and IDs in the request body or URL.
+      responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
+    delete:
+      tags: [Search]
+      summary: Clear Legacy Scroll (unsupported)
+      x-proxy-support: unsupported
+      x-proxy-notes: Always rejected, including indexed variants and IDs in the request body or URL.
+      responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
   /_query:
     post:
       tags: [Search]
@@ -533,6 +590,11 @@ paths:
               schema: { type: string }
 components:
   parameters:
+    SearchBudget:
+      name: timeout
+      in: query
+      description: Execution budget shared by the search or batch. Zero expires immediately. Use -1 for no additional limit.
+      schema: { type: string, example: 5s }
     Index:
       name: index
       in: path
@@ -557,7 +619,7 @@ components:
       schema: { type: string }
   requestBodies:
     SearchBody:
-      description: ES _search body with Query DSL, aggregations, and pagination fields.
+      description: ES _search body with Query DSL, aggregations, pagination fields and optional timeout for this search.
       required: true
       content:
         application/json:
@@ -581,6 +643,11 @@ components:
   responses:
     BadRequest:
       description: Malformed or unsupported request.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    SearchTimeout:
+      description: Search execution deadline exceeded (timeout_exception).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }

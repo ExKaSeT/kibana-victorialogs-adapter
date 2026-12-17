@@ -10,13 +10,9 @@ import (
 	"example.com/kibana-victorialogs-adapter/internal/query"
 )
 
-// translateESQLWhere parses an ES|QL WHERE condition (a bounded subset) and
+// translateESQLWhereBound parses an ES|QL WHERE condition (a bounded subset) and
 // returns its LogsQL equivalent. Supported: field OP value joined by AND/OR with
 // optional NOT; scalar literals; operators ==, !=, >, >=, <, <=, LIKE and IN.
-func translateESQLWhere(expr string) (string, error) {
-	return translateESQLWhereBound(expr, nil, nil)
-}
-
 func translateESQLWhereBound(expr string, params map[string]any, dateFields map[string]string) (string, error) {
 	toks, err := tokenizeESQL(expr)
 	if err != nil {

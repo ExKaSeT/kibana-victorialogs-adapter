@@ -20,7 +20,6 @@ import (
 	"example.com/kibana-victorialogs-adapter/internal/metrics"
 	"example.com/kibana-victorialogs-adapter/internal/proxy"
 	"example.com/kibana-victorialogs-adapter/internal/query"
-	"example.com/kibana-victorialogs-adapter/internal/response"
 	"example.com/kibana-victorialogs-adapter/internal/savedobjects"
 	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
@@ -77,16 +76,14 @@ func run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 
 	m := metrics.New()
 	p := proxy.New(proxy.Options{
-		VL:              vl,
-		Translator:      query.New(),
-		Metadata:        registry,
-		Logger:          logger,
-		Metrics:         m,
-		Scrolls:         response.NewScrollStore(cfg.SavedObjects.ScrollTTL),
-		SavedObjects:    savedobjects.NewHandler(store),
-		Security:        metadata.SecurityHandler,
-		StreamThreshold: cfg.Search.StreamThreshold,
-		Tenants:         tenantResolver(cfg.Tenants),
+		VL:           vl,
+		Translator:   query.New(),
+		Metadata:     registry,
+		Logger:       logger,
+		Metrics:      m,
+		SavedObjects: savedobjects.NewHandler(store),
+		Security:     metadata.SecurityHandler,
+		Tenants:      tenantResolver(cfg.Tenants),
 	})
 
 	gate := &proxy.ShutdownGate{}

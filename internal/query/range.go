@@ -42,9 +42,7 @@ func (h *RangeHandler) Translate(node ASTNode) (string, error) {
 			return "", err
 		}
 	}
-	if !bareTerm.MatchString(field) {
-		field = strconv.Quote(field)
-	}
+	field = FormatField(field)
 	parts := make([]string, 0, len(n.Conditions))
 	for _, c := range n.Conditions {
 		op, ok := rangeOpSymbols[c.Op]

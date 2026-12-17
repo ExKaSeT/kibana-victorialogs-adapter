@@ -25,9 +25,9 @@ const doc = (event_id, seconds, fields) => ({
 const events = [
   doc('long', 1, { component: long, physical: 'root', 'physical.keyword': 'actual', mixed: 'root', 'mixed.keyword': 'physical', env: 'prod', 'env.keyword': 'dev', app: 'KEK' }),
   doc('longer', 2, { component: longPrefix, physical: 'actual', 'physical.keyword': 'other', mixed: 'physical', 'mixed.keyword': 'other', env: 'prod-eu', 'env.keyword': 'prod', app: 'KEK' }),
-  doc('lower', 3, { component: long.slice(0, -5) + 'Exact', app: 'kek' }),
+  doc('lower', 3, { component: long.slice(0, -5) + 'eXaCt', app: 'kek' }),
   doc('missing', 4, { message: 'prod ready' }),
-  doc('empty', 5, { component: '', _kvl_empty_fields: ['component'] }),
+  doc('empty', 5, { component: '' }),
 ];
 
 function search(index, body) {
@@ -36,11 +36,12 @@ function search(index, body) {
 
 const query = (...conditions) => ({ bool: { filter: [{ range: { '@timestamp': { gte: start, lt: end } } }, ...conditions] } });
 
-async function measured(action) {
+async function measured(action, { noReads = false } = {}) {
   const offset = (await trafficRequests(traffic)).length;
   const response = await action();
   const requests = (await trafficRequests(traffic)).slice(offset).filter(({ path }) => path === '/select/logsql/query');
-  assert.ok(requests.length, 'Expected recorded query to VictoriaLogs');
+  if (noReads) assert.deepEqual(requests, [], 'An impossible search must skip VictoriaLogs');
+  else assert.ok(requests.length, 'Expected recorded query to VictoriaLogs');
   return { response, requests };
 }
 
@@ -169,28 +170,34 @@ async function checkComposedFilters() {
   const exact = { term: { [componentKeyword]: long } };
   const exists = { exists: { field: componentKeyword } };
   const cases = [
-    ['exists', [exists], ['long', 'longer', 'lower', 'empty'], /"component":\*/],
+    ['exists', [exists], ['long', 'longer', 'lower', 'empty'], /"component":\*/, ['long', 'longer', 'lower']],
     ['wildcard', [wildcard], ['long', 'longer'], /"component":~"\^/],
     ['and-primary-and-virtual', [wildcard, { match: { component: 'suffix' } }], ['longer'], /\bAND\b/],
     ['mixed-or', [{ bool: { should: [exact, { term: { event_id: 'missing' } }] } }], ['long', 'missing'], /\bOR\b/],
     ['negative', [{ bool: { must_not: exact } }], ['longer', 'lower', 'missing', 'empty'], /\bNOT\b/],
-    ['negative-exists', [{ bool: { must_not: exists } }], ['missing'], /\bNOT\b/],
-    ['empty-exact', [{ term: { [componentKeyword]: '' } }], ['empty'], /json_array_contains_any\("component"\)/],
+    ['negative-exists', [{ bool: { must_not: exists } }], ['missing'], /\bNOT\b/, ['missing', 'empty']],
+    ['empty-exact', [{ term: { [componentKeyword]: '' } }], ['empty'], null, []],
+    ['empty-terms', [{ terms: { [componentKeyword]: [''] } }], ['empty'], null, []],
+    ['mixed-terms', [{ terms: { [componentKeyword]: ['', long] } }], ['long', 'empty'], /"?component"?:in\(/, ['long']],
+    ['case-sensitive', [{ match: { component: 'exact' } }], ['long', 'longer', 'lower'],
+      /"component":"exact"/, ['long', 'longer']],
+    ['negative-case-sensitive', [{ bool: { must_not: { match_phrase: { component: 'exact' } } } }], ['missing', 'empty'],
+      /NOT .*"component":"exact"/, ['lower', 'missing', 'empty']],
   ];
   const evidence = [];
-  for (const [name, conditions, ids, expression] of cases) {
+  for (const [name, conditions, ids, expression, candidateIDs = ids] of cases) {
     const body = { size: 20, track_total_hits: true, sort: timeSort, query: query(...conditions) };
     const baseline = await reference(body);
     checkResults(baseline, ids);
     for (const index of [inferred, declared]) {
-      const sample = await measured(() => search(index, body));
-      checkResults(sample.response, ids);
-      checkDirect(sample.requests, componentKeyword, expression);
+      const sample = await measured(() => search(index, body), { noReads: expression === null });
+      checkResults(sample.response, candidateIDs);
+      if (expression) checkDirect(sample.requests, componentKeyword, expression);
+      for (const { query } of sample.requests) assert.doesNotMatch(query, /json_array_contains_any/);
       for (const { _source } of sample.response.hits.hits) {
         const original = events.find(({ event_id }) => event_id === _source.event_id);
-        assert.equal(_source.component, original.component);
+        assert.equal(_source.component, original.component === '' ? undefined : original.component);
         assert.equal(_source[componentKeyword], undefined);
-        assert.equal(_source._kvl_empty_fields, undefined);
       }
       evidence.push({ index, name, body, baseline, ...sample });
     }

@@ -106,20 +106,16 @@ func ParseAggs(body []byte) ([]AggSpec, error) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
-	aggsRaw, ok := raw["aggs"]
-	if !ok {
-		aggsRaw, ok = raw["aggregations"]
-	}
-	if !ok {
-		return nil, nil
-	}
-	return parseAggDefs(aggsRaw)
+	return parseSubAggs(raw)
 }
 
 func parseAggDefs(raw json.RawMessage) ([]AggSpec, error) {
 	var defs map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &defs); err != nil {
 		return nil, err
+	}
+	if defs == nil {
+		return nil, fmt.Errorf("aggregation definitions must be an object")
 	}
 	names := make([]string, 0, len(defs))
 	for name := range defs {
@@ -129,44 +125,55 @@ func parseAggDefs(raw json.RawMessage) ([]AggSpec, error) {
 
 	out := make([]AggSpec, 0, len(defs))
 	for _, name := range names {
-		spec, ok, err := parseAggNode(name, defs[name])
+		spec, err := parseAggNode(name, defs[name])
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			out = append(out, spec)
-		}
+		out = append(out, spec)
 	}
 	return out, nil
 }
 
-func parseAggNode(name string, raw json.RawMessage) (AggSpec, bool, error) {
+func parseAggNode(name string, raw json.RawMessage) (AggSpec, error) {
 	var node map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &node); err != nil {
-		return AggSpec{}, false, err
+		return AggSpec{}, err
 	}
 	subAggs, err := parseSubAggs(node)
 	if err != nil {
-		return AggSpec{}, false, err
+		return AggSpec{}, err
 	}
-	for kind, rawParams := range node {
-		if isAggMetaKey(kind) {
+	if rawMeta, ok := node["meta"]; ok {
+		var meta map[string]json.RawMessage
+		if err := json.Unmarshal(rawMeta, &meta); err != nil || meta == nil {
+			return AggSpec{}, fmt.Errorf("aggregation metadata must be an object")
+		}
+	}
+	var kind string
+	for key := range node {
+		if isAggMetaKey(key) {
 			continue
 		}
-		var params map[string]any
-		if err := json.Unmarshal(rawParams, &params); err != nil {
-			return AggSpec{}, false, err
+		if kind != "" || key == "" {
+			return AggSpec{}, fmt.Errorf("aggregation must have exactly one type")
 		}
-		if kind == "composite" && params["after"] != nil {
-			if err := preserveCompositeCursor(rawParams, params); err != nil {
-				return AggSpec{}, false, err
-			}
-		}
-		spec := parseAggSpec(name, kind, params)
-		spec.SubAggs = subAggs
-		return spec, true, nil
+		kind = key
 	}
-	return AggSpec{}, false, nil
+	if kind == "" {
+		return AggSpec{}, fmt.Errorf("aggregation must have exactly one type")
+	}
+	var params map[string]any
+	if err := json.Unmarshal(node[kind], &params); err != nil || params == nil {
+		return AggSpec{}, fmt.Errorf("aggregation parameters must be an object")
+	}
+	if kind == "composite" && params["after"] != nil {
+		if err := preserveCompositeCursor(node[kind], params); err != nil {
+			return AggSpec{}, err
+		}
+	}
+	spec := parseAggSpec(name, kind, params)
+	spec.SubAggs = subAggs
+	return spec, nil
 }
 
 func preserveCompositeCursor(raw json.RawMessage, params map[string]any) error {
@@ -188,6 +195,9 @@ func preserveCompositeCursor(raw json.RawMessage, params map[string]any) error {
 
 func parseSubAggs(node map[string]json.RawMessage) ([]AggSpec, error) {
 	raw, ok := node["aggs"]
+	if _, also := node["aggregations"]; ok && also {
+		return nil, fmt.Errorf("use one aggregation definitions object")
+	}
 	if !ok {
 		raw, ok = node["aggregations"]
 	}
@@ -432,12 +442,15 @@ func (p *aggPlanner) planTermsUniverse(group string) {
 func (p *aggPlanner) groupToken(s AggSpec) (string, error) {
 	switch s.Kind {
 	case aggKindTerms:
-		return p.groupPart(s.Field, s.BackendField()), nil
+		return p.groupPart(s.Field, FormatField(s.BackendField())), nil
 	case aggKindHistogram:
 		if s.Interval == "" {
 			return "", fmt.Errorf("histogram agg %q requires an interval", s.Name)
 		}
-		return p.groupPart(s.Field+":"+s.Interval, s.BackendField()+":"+s.Interval), nil
+		if validateNumber("double", s.Interval) != nil {
+			return "", unsafeAggBound(s.Kind)
+		}
+		return p.groupPart(s.Field+":"+s.Interval, FormatField(s.BackendField())+":"+s.Interval), nil
 	default:
 		return "", unsupportedAggKind(s.Kind)
 	}
@@ -446,7 +459,7 @@ func (p *aggPlanner) groupToken(s AggSpec) (string, error) {
 // metricColumns renders "expr as alias" stats columns for a metric spec.
 // Percentiles fan out to one quantile column per percent (alias_p<i>).
 func metricColumns(s AggSpec) []string {
-	field := s.BackendField()
+	field := FormatField(s.BackendField())
 	switch s.Kind {
 	case aggKindPercentiles:
 		cols := make([]string, 0, len(s.Percents))

@@ -2,14 +2,111 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"example.com/kibana-victorialogs-adapter/internal/tenant"
 )
+
+func TestVLDiagnosticTimeBound(t *testing.T) {
+	for _, boundedSearch := range []bool{false, true} {
+		name := "no search deadline"
+		if boundedSearch {
+			name = "shorter search deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			closed := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				if _, err := w.Write([]byte("incomplete private diagnostic")); err != nil {
+					t.Errorf("write diagnostic: %v", err)
+				}
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					close(closed)
+				case <-time.After(2 * time.Second):
+				}
+			}))
+			defer srv.Close()
+			ctx := t.Context()
+			if boundedSearch {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+			}
+			start := time.Now()
+			_, err := NewVL(srv.URL).Query(ctx, "*", time.Time{}, time.Time{}, 0)
+			if time.Since(start) > time.Second || err == nil || strings.Contains(err.Error(), "private") || errors.Is(err, ErrQueryTimeout) || errors.Is(err, ErrQueryQueue) {
+				t.Errorf("diagnostic took %v; error = %v", time.Since(start), err)
+			}
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Error("diagnostic connection was not closed promptly")
+			}
+		})
+	}
+}
+
+func TestVLDiagnosticClassification(t *testing.T) {
+	const execution = "the request couldn't be executed in 0.002 seconds; possible solutions: to increase -search.maxQueryDuration=1s; to pass bigger value to 'timeout' query arg"
+	const queue = "couldn't start executing the request in 1.000 seconds, since -search.maxConcurrentRequests=1 concurrent requests are already executed"
+	for _, tc := range []struct {
+		name, diagnostic string
+		want             error
+	}{
+		{"execution", execution, ErrQueryTimeout},
+		{"queue", queue, ErrQueryQueue},
+		{"truncated", execution[:len(execution)-4], nil},
+		{"oversized", queue + strings.Repeat("x", 2048), nil},
+		{"unknown", "private detail", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, tc.diagnostic, http.StatusServiceUnavailable)
+			}))
+			defer srv.Close()
+			_, err := NewVL(srv.URL).Query(t.Context(), "*", time.Time{}, time.Time{}, 0)
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) {
+					t.Errorf("error = %v, want %v", err, tc.want)
+				}
+			} else if err == nil || err.Error() != "VL status 503" {
+				t.Errorf("error = %v, want generic status error", err)
+			}
+		})
+	}
+}
+
+func TestVLSuccessfulQueryOutlivesDiagnosticTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(diagnosticTimeout + 50*time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		time.Sleep(diagnosticTimeout + 50*time.Millisecond)
+		if _, err := w.Write([]byte("result")); err != nil {
+			t.Errorf("write result: %v", err)
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	body, err := NewVL(srv.URL).Query(ctx, "*", time.Time{}, time.Time{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil || string(data) != "result" {
+		t.Errorf("successful body = %q, err = %v", data, err)
+	}
+}
 
 func TestVLBackend_Query(t *testing.T) {
 	cases := []struct {

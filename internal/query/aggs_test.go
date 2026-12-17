@@ -28,6 +28,32 @@ func TestCompositePlanPreservesCursorAndRawTuples(t *testing.T) {
 	}
 }
 
+func TestCompositeMetricAfterFieldNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, sources, after, groups, filter string
+		aliases                              map[string]string
+	}{
+		{"plain", `[{"key":{"terms":{"field":"sample"}}}]`, `{"key":"1"}`, `sample`, `sample:>"1"`, nil},
+		{"quoted", `[{"key":{"terms":{"field":"sample field"}}}]`, `{"key":"1"}`, `"sample field"`, `"sample field":>"1"`, nil},
+		{"alias", `[{"key":{"terms":{"field":"sample.keyword"}}}]`, `{"key":"1"}`, `"sample field"`, `"sample field":>"1"`, map[string]string{"sample.keyword": "sample field"}},
+		{"compound", `[{"first":{"terms":{"field":"sample field"}}},{"second":{"terms":{"field":"sample"}}}]`, `{"first":"1","second":"2"}`, `"sample field", sample`, `"sample field":>"1" OR ("sample field":="1" AND sample:>"2")`, nil},
+		{"compound alias", `[{"first":{"terms":{"field":"sample"}}},{"second":{"terms":{"field":"special.keyword"}}}]`, `{"first":"1","second":"2"}`, `sample, "sample field"`, `sample:>"1" OR (sample:="1" AND "sample field":>"2")`, map[string]string{"special.keyword": "sample field"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"aggs":{"c":{"composite":{"size":10,"sources":` + tc.sources + `,"after":` + tc.after + `},"aggs":{"total":{"sum":{"field":"amount"}}}}}}`
+			specs, err := ParseAggs([]byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			queries, _, err := BuildAggPlan("*", AggPlanOpts{KeywordAliases: tc.aliases}, specs)
+			want := `(*) AND (` + tc.filter + `) | stats by (` + tc.groups + `) count() as count, sum(amount) as __m0`
+			if err != nil || len(queries) != 1 || queries[0].LogsQL != want {
+				t.Fatalf("queries = %#v, error = %v; want %q", queries, err, want)
+			}
+		})
+	}
+}
+
 func TestParseAggs_NestedDateHistogramTerms(t *testing.T) {
 	body := []byte(`{
 		"aggs": {

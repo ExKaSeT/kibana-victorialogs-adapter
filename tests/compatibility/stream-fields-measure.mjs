@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
-import { ndjson, rawRequest, request, waitUntil } from './fixture.mjs';
+import { assertVictoriaRows, ndjson, rawRequest, request, waitUntil } from './fixture.mjs';
 import { trafficRequests } from './vl-traffic.mjs';
 
 const start = '2026-02-08T00:00:00.000Z';
@@ -101,8 +101,11 @@ async function verifyIngestion(traffic, victorialogs, adapter, report) {
     await ingest(victorialogs, [row(fixture, 'KEK', 'legacy', 1)], 'fixture');
   }
   await waitUntil(fixture, 25_000, async () => {
-    assert.equal(await count(victorialogs, where), 2);
-    assert.equal(await count(victorialogs, `${manual} AND ${where}`), 1);
+    const window = { start, end, idField: '_id' };
+    await assertVictoriaRows(victorialogs, where, ['current', 'legacy'], window);
+    // Match the exact backend filters of the unconfigured and configured adapters.
+    await assertVictoriaRows(victorialogs, '"app":="KEK"', ['current', 'legacy'], window);
+    await assertVictoriaRows(victorialogs, manual, ['current'], window);
   });
   const evidence = report.ingestion = { queries: {}, adapters: {} };
   const base = traffic + '/native';

@@ -31,14 +31,24 @@ mapping writes reject `ignore_above`. The query path uses stored schemas
 without evaluating historical limits.
 
 `internal/query` extracts selectors from required exact comparisons in the
-parsed DSL. Each aggregation request inherits the filter for its own scope.
+parsed DSL, including compatible groups of exact exclusions. The planner groups exact exclusions by mapped source and comparison type and orders independent conjunctions before rendering. It keeps nested groups and pipeline boundaries intact. Each aggregation request inherits the filter for its own scope.
 `global` and zero-count term key discovery use the time window independently of
 the search filter. Selectors stay in the initial LogsQL expression. Hits,
 pagination, and counts use the same scoped filter. [Stream field rules](API.md#stream-fields)
 
+The backend classifies known VictoriaLogs deadline diagnostics with a 250 ms and 2048-byte limit on HTTP 503 diagnostics. Search handlers return a terminal timeout for an execution deadline and stop dependent steps on count errors. Other upstream errors keep gateway status. Successful upstream responses retain the search context for their entire lifetime.
+
 ## State and extension points
 
 - `internal/savedobjects` owns the bbolt transactions for saved objects, aliases, logical index metadata and startup migrations. One adapter process owns each database file. Opening a locked database times out after five seconds. A backup captures the bbolt state while the service is running.
-- Scroll contexts and the field discovery cache are process-local. Parallel requests share the first field discovery load. Once warm, the cache serves the last successful list while a single refresh runs after TTL expiry on demand. [Field cache configuration](SETUP.md#field-discovery-cache)
+- Log search results are prepared before the HTTP response is written, and backend response bodies are closed first.
+- The field discovery cache is process-local. Parallel requests share the first field discovery load and wait using their own request contexts. The shared load has its own HTTP timeout. Once warm, the cache serves the last successful list while a single refresh runs after TTL expiry on demand. [Field cache configuration](SETUP.md#field-discovery-cache)
 - Extend Query DSL in `internal/query` through the handler registry. `BuildAggPlan` prepares bucket and metric queries. `response.FormatAggsMulti` assembles the aggregation tree and applies pipeline calculations.
 - Configuration comes from environment variables. Operational endpoints and storage setup are documented in [Setup](SETUP.md). Query behavior and limitations are documented in [API](API.md).
+The request context enforces a shared deadline across field discovery waits,
+sequential steps and body reads. Each upstream call receives the remaining time.
+Search completion and each batch item are checked before returning success. For standalone
+stream exclusion lists the page uses an equivalent row predicate, while
+aggregate queries retain stream pruning.
+Text words and phrases preserve the input case across hits, counts and
+histograms. Exclusions use the same matcher before negation.

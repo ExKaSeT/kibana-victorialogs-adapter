@@ -1,6 +1,10 @@
 package query
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
 
 type PrefixHandler struct{ keywordAliases keywordAliases }
 
@@ -11,5 +15,9 @@ func (h *PrefixHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("expected PrefixNode, got %T", node)
 	}
-	return h.keywordAliases.source(n.Field) + ":" + n.Prefix + "*", nil
+	prefix := n.Prefix
+	if prefix != "" && (!bareTerm.MatchString(prefix) || strings.HasPrefix(prefix, "-")) {
+		prefix = strconv.Quote(prefix)
+	}
+	return FormatField(h.keywordAliases.source(n.Field)) + ":" + prefix + "*", nil
 }

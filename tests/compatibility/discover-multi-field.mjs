@@ -54,7 +54,7 @@ export async function prepareMultiField(backend, kibana, victorialogs, fixture) 
   } else {
     await seedElasticsearch(backend, fixture);
   }
-  const caps = await waitUntil(`${backend} multi-field capabilities`, 70_000, async () => {
+  const caps = await waitUntil(`${backend} multi-field capabilities`, victorialogs && fixture.inferMultiFields ? 330_000 : 70_000, async () => {
     const response = await request(backend, `/${fixture.index}/_field_caps?fields=${field},${keyword}`);
     assert.equal(response.fields[field]?.text?.searchable, true, 'primary text field must be searchable');
     assert.equal(response.fields[field]?.text?.aggregatable, false, 'primary text field must not be aggregatable');

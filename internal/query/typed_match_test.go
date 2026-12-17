@@ -19,8 +19,8 @@ func TestTranslateMappedMatch(t *testing.T) {
 	}{
 		{`{"match":{"active":false}}`, `"active":="false"`},
 		{`{"match":{"score":{"query":2}}}`, `"score":="2"`},
-		{`{"match":{"title":"Bar baz"}}`, `("title":i("Bar") OR "title":i("baz"))`},
-		{`{"match_phrase":{"title":"Bar baz"}}`, `"title":i("Bar baz")`},
+		{`{"match":{"title":"Bar baz"}}`, `("title":"Bar" OR "title":"baz")`},
+		{`{"match_phrase":{"title":"Bar baz"}}`, `"title":"Bar baz"`},
 		{`{"match_phrase":{"_msg":"Bar baz"}}`, `"_msg":="Bar baz"`},
 		{`{"wildcard":{"label":{"value":"foo ba*"}}}`, `"label":~"^(?:foo ba.*)$"`},
 	}

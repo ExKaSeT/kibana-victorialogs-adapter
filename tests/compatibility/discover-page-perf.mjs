@@ -83,11 +83,20 @@ function expectedPage(fixture, step) {
   return ordered.slice(offset, offset + pageSize);
 }
 
-function assertPage(response, expected) {
+function assertUntrackedTotal(response, lane) {
+  assert.deepEqual(response.total, lane === 'baseline' ? { value: response.hits.length, relation: 'eq' } : undefined);
+}
+
+function comparableResponse(response) {
+  const { total: _total, ...rest } = response;
+  return rest;
+}
+
+function assertPage(response, expected, lane) {
   assert.deepEqual(response.hits.map(({ id }) => id), expected.map(({ _id }) => _id));
   assert.deepEqual(response.hits.map(({ sort }) => sort?.[0]), expected.map(({ _time }) => _time));
   assert.ok(response.hits.every(({ sort }) => Number.isSafeInteger(sort?.[1])));
-  assert.deepEqual(response.total, { value: expected.length, relation: 'eq' });
+  assertUntrackedTotal(response, lane);
 }
 
 function nativePage(fixture, cursor) {
@@ -141,7 +150,7 @@ function verifyPerformance(fixtures, report) {
     for (const [step, lanes] of Object.entries(report[fixture.tag].samples)) {
       const expected = expectedPage(fixture, step);
       for (const baseline of lanes.baseline) {
-        assertPage(baseline.response, expected);
+        assertPage(baseline.response, expected, 'baseline');
         assert.equal(baseline.logRows, fixture.events.length, `baseline ${fixture.tag} ${step} full-window rows`);
       }
       for (const native of lanes.native) {
@@ -150,8 +159,8 @@ function verifyPerformance(fixtures, report) {
       }
       const checkedLane = baselineOnly ? 'baseline' : 'candidate';
       for (const sample of lanes[checkedLane]) {
-        assertPage(sample.response, expected);
-        assert.deepEqual(sample.response, lanes.baseline[0].response, `${fixture.tag} ${step} old-path contract`);
+        assertPage(sample.response, expected, checkedLane);
+        assert.deepEqual(comparableResponse(sample.response), comparableResponse(lanes.baseline[0].response), `${fixture.tag} ${step} old-path contract`);
         assert.ok(!sample.requests.some(exactCount), `${fixture.tag} ${step} requested an exact total`);
         assertBounded(sample, checkedLane, fixture, step);
       }
@@ -170,8 +179,8 @@ async function walkPages(lane, fixture) {
   for (let i = 0; i <= Math.ceil(fixture.events.length / request.size); i++) {
     const sample = await measure(lane, () => search(lane, fixture, { ...request, search_after: after }));
     samples.push({ after, ...sample });
-    const { hits, total } = sample.response;
-    assert.deepEqual(total, { value: hits.length, relation: 'eq' });
+    const { hits } = sample.response;
+    assertUntrackedTotal(sample.response, lane);
     assert.ok(!sample.requests.some(exactCount), `${lane} tie page exact count`);
     if (!hits.length) break;
     after = hits.at(-1).sort;
@@ -228,15 +237,19 @@ async function verifyContracts(ties, ordinary, report) {
     for (const name of ['count', 'noCount']) assert.deepEqual(evidence[name].logRequests, [], `${lane} size:0 hit reads`);
     assert.ok(evidence.count.requests.some(exactCount), `${lane} size:0 exact total uses stats count`);
     assert.ok(!evidence.noCount.requests.some(exactCount), `${lane} size:0 without exact total`);
+    for (const name of ['ascending', 'noCount']) assertUntrackedTotal(evidence[name].response, lane);
     const buckets = evidence.histogram.response.aggregations.time.buckets;
     assert.deepEqual(buckets.map(({ key, doc_count }) => [key, doc_count]), [...expectedHistogram]);
   }
   if (!baselineOnly) {
-    for (const name of ['ascending', 'count', 'noCount', 'countPage', 'countAfter', 'histogram']) {
+    for (const name of ['count', 'countPage', 'countAfter', 'histogram']) {
       assert.deepEqual(report.candidate[name].response, report.baseline[name].response, `${name} contract`);
     }
-    assert.deepEqual(report.candidate.ties.map(({ after, response }) => ({ after, response })),
-      report.baseline.ties.map(({ after, response }) => ({ after, response })), 'tie pages compared with old adapter');
+    for (const name of ['ascending', 'noCount']) {
+      assert.deepEqual(comparableResponse(report.candidate[name].response), comparableResponse(report.baseline[name].response), `${name} contract`);
+    }
+    assert.deepEqual(report.candidate.ties.map(({ after, response }) => ({ after, response: comparableResponse(response) })),
+      report.baseline.ties.map(({ after, response }) => ({ after, response: comparableResponse(response) })), 'tie pages compared with old adapter');
   }
 }
 

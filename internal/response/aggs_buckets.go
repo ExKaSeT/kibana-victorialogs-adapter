@@ -6,52 +6,58 @@ import "fmt"
 // per-bucket filters rather than field values, so each reads its own VL result
 // set (keyed by path + the bucket's combined cond) and recurses children under
 // that cond.
-func formatCondBuckets(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) any {
+func (f *aggFormatter) formatCondBuckets(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) any {
 	switch spec.Kind {
 	case "filter", "missing":
-		return condSingleBucket(results, spec, path, filter)
+		return f.condSingleBucket(results, spec, path, filter)
 	case "filters", "adjacency_matrix":
-		return condKeyedBuckets(results, spec, path, filter)
+		return f.condKeyedBuckets(results, spec, path, filter)
 	}
-	return condRangeBuckets(results, spec, path, filter)
+	return f.condRangeBuckets(results, spec, path, filter)
 }
 
 // condSingleBucket handles "filter" and "missing": one bucket with doc_count and
 // nested aggs, no buckets array.
-func condSingleBucket(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) map[string]any {
+func (f *aggFormatter) condSingleBucket(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) map[string]any {
 	if len(spec.Conds) == 0 {
 		return map[string]any{"doc_count": 0}
 	}
 	cond := spec.Conds[0]
-	rows := matchingRows(results[discKey(path, cond)], filter)
-	row, count := firstRow(rows)
+	rows := f.matchingRows(results[discKey(path, cond)], filter)
+	row, count := f.firstRow(rows)
 	out := map[string]any{"doc_count": count}
-	for k, v := range condChildAggs(results, spec, path, cond, filter, row) {
+	for k, v := range f.condChildAggs(results, spec, path, cond, filter, row) {
 		out[k] = v
 	}
 	return out
 }
 
 // condKeyedBuckets handles "filters"/"adjacency_matrix": an object of named buckets.
-func condKeyedBuckets(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) map[string]any {
+func (f *aggFormatter) condKeyedBuckets(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) map[string]any {
 	buckets := map[string]any{}
 	for i, cond := range spec.Conds {
-		rows := matchingRows(results[discKey(path, cond)], filter)
-		row, count := firstRow(rows)
-		buckets[spec.CondLabels[i]] = condBucketMap(results, spec, path, cond, filter, count, row)
+		if f.stopped() {
+			return nil
+		}
+		rows := f.matchingRows(results[discKey(path, cond)], filter)
+		row, count := f.firstRow(rows)
+		buckets[spec.CondLabels[i]] = f.condBucketMap(results, spec, path, cond, filter, count, row)
 	}
 	return map[string]any{"buckets": buckets}
 }
 
 // condRangeBuckets handles "range"/"date_range"/"ip_range": an ordered array of
 // buckets carrying key/from/to plus nested aggs.
-func condRangeBuckets(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) map[string]any {
+func (f *aggFormatter) condRangeBuckets(results map[string][]AggRow, spec AggSpecInfo, path []string, filter map[string]string) map[string]any {
 	ranges := rangeSpecs(spec)
 	out := make([]map[string]any, 0, len(spec.Conds))
 	for i, cond := range spec.Conds {
-		rows := matchingRows(results[discKey(path, cond)], filter)
-		row, count := firstRow(rows)
-		bucket := condBucketMap(results, spec, path, cond, filter, count, row)
+		if f.stopped() {
+			return nil
+		}
+		rows := f.matchingRows(results[discKey(path, cond)], filter)
+		row, count := f.firstRow(rows)
+		bucket := f.condBucketMap(results, spec, path, cond, filter, count, row)
 		if i < len(ranges) {
 			for k, v := range rangeBucketKey(ranges[i]) {
 				bucket[k] = v
@@ -66,9 +72,9 @@ func condRangeBuckets(results map[string][]AggRow, spec AggSpecInfo, path []stri
 }
 
 // condBucketMap builds a bucket body (doc_count + nested aggs) for one cond.
-func condBucketMap(results map[string][]AggRow, spec AggSpecInfo, path []string, cond string, filter map[string]string, count int64, row map[string]any) map[string]any {
+func (f *aggFormatter) condBucketMap(results map[string][]AggRow, spec AggSpecInfo, path []string, cond string, filter map[string]string, count int64, row map[string]any) map[string]any {
 	out := map[string]any{"doc_count": count}
-	for k, v := range condChildAggs(results, spec, path, cond, filter, row) {
+	for k, v := range f.condChildAggs(results, spec, path, cond, filter, row) {
 		out[k] = v
 	}
 	return out
@@ -76,24 +82,30 @@ func condBucketMap(results map[string][]AggRow, spec AggSpecInfo, path []string,
 
 // condChildAggs renders a cond bucket's children: metrics read from the bucket's
 // own row; bucket children recurse under this cond as the discriminator.
-func condChildAggs(results map[string][]AggRow, spec AggSpecInfo, path []string, cond string, filter map[string]string, row map[string]any) map[string]any {
+func (f *aggFormatter) condChildAggs(results map[string][]AggRow, spec AggSpecInfo, path []string, cond string, filter map[string]string, row map[string]any) map[string]any {
 	aggs := map[string]any{}
 	for _, sub := range spec.SubAggs {
+		if f.stopped() {
+			return nil
+		}
 		if isPipelineAggKind(sub.Kind) {
 			continue
 		}
 		if metricAggKinds[sub.Kind] {
-			aggs[sub.Name] = metricValue(sub, row)
+			aggs[sub.Name] = f.metricValue(sub, row)
 			continue
 		}
-		aggs[sub.Name] = formatAggNode(results, sub, path, cond, filter)
+		aggs[sub.Name] = f.formatAggNode(results, sub, path, cond, filter)
 	}
 	return aggs
 }
 
-func firstRow(rows []AggRow) (map[string]any, int64) {
+func (f *aggFormatter) firstRow(rows []AggRow) (map[string]any, int64) {
 	var count int64
 	for _, r := range rows {
+		if f.stopped() {
+			return nil, 0
+		}
 		count += r.Count
 		if r.Fields != nil {
 			return r.Fields, count
@@ -130,34 +142,40 @@ func rangeBucketKey(rm map[string]any) map[string]any {
 }
 
 // formatGlobalBucket renders a "global" agg: one bucket spanning all documents.
-func formatGlobalBucket(results map[string][]AggRow, spec AggSpecInfo, path []string) map[string]any {
+func (f *aggFormatter) formatGlobalBucket(results map[string][]AggRow, spec AggSpecInfo, path []string) map[string]any {
 	rows := results[discKey(path, spec.GroupPart)]
-	row, count := firstRow(rows)
+	row, count := f.firstRow(rows)
 	out := map[string]any{"doc_count": count}
 	for _, sub := range spec.SubAggs {
+		if f.stopped() {
+			return nil
+		}
 		if isPipelineAggKind(sub.Kind) || metricAggKinds[sub.Kind] {
 			if metricAggKinds[sub.Kind] {
-				out[sub.Name] = metricValue(sub, row)
+				out[sub.Name] = f.metricValue(sub, row)
 			}
 			continue
 		}
-		out[sub.Name] = formatAggNode(results, sub, path, spec.GroupPart, nil)
+		out[sub.Name] = f.formatAggNode(results, sub, path, spec.GroupPart, nil)
 	}
 	return out
 }
 
 // formatComposite renders a composite agg: buckets keyed by a per-source value
 // object, with after_key taken from the last row.
-func formatComposite(results map[string][]AggRow, spec AggSpecInfo, path []string, disc string, filter map[string]string) map[string]any {
+func (f *aggFormatter) formatComposite(results map[string][]AggRow, spec AggSpecInfo, path []string, disc string, filter map[string]string) map[string]any {
 	parts := append(append([]string{}, path...), spec.GroupPart)
-	rows := matchingRows(results[discKey(parts, disc)], filter)
+	rows := f.matchingRows(results[discKey(parts, disc)], filter)
 	if len(spec.SubAggs) == 0 {
-		return formatCompositePage(rows, spec)
+		return f.formatCompositePage(rows, spec)
 	}
 	fields := stringsSplit(spec.GroupPart)
 	out := make([]map[string]any, 0, len(rows))
 	var after map[string]any
 	for _, r := range rows {
+		if f.stopped() {
+			return nil
+		}
 		key := map[string]any{}
 		for i, f := range fields {
 			if i < len(fields) {
@@ -166,11 +184,14 @@ func formatComposite(results map[string][]AggRow, spec AggSpecInfo, path []strin
 		}
 		bucket := map[string]any{"key": key, "doc_count": r.Count}
 		for _, sub := range spec.SubAggs {
+			if f.stopped() {
+				return nil
+			}
 			if isPipelineAggKind(sub.Kind) {
 				continue
 			}
 			if metricAggKinds[sub.Kind] {
-				bucket[sub.Name] = metricValue(sub, r.Fields)
+				bucket[sub.Name] = f.metricValue(sub, r.Fields)
 			}
 		}
 		out = append(out, bucket)
@@ -227,12 +248,15 @@ func compositeSourceName(spec AggSpecInfo, i int) string {
 
 // formatMultiTerms renders multi_terms: buckets whose key is the array of the
 // grouped field values, plus key_as_string.
-func formatMultiTerms(results map[string][]AggRow, spec AggSpecInfo, path []string, disc string, filter map[string]string) map[string]any {
+func (f *aggFormatter) formatMultiTerms(results map[string][]AggRow, spec AggSpecInfo, path []string, disc string, filter map[string]string) map[string]any {
 	parts := append(append([]string{}, path...), spec.GroupPart)
-	rows := matchingRows(results[discKey(parts, disc)], filter)
+	rows := f.matchingRows(results[discKey(parts, disc)], filter)
 	fields := stringsSplit(spec.GroupPart)
 	out := make([]map[string]any, 0, len(rows))
 	for _, r := range rows {
+		if f.stopped() {
+			return nil
+		}
 		key := make([]any, 0, len(fields))
 		keyStr := ""
 		for i, f := range fields {
@@ -245,11 +269,14 @@ func formatMultiTerms(results map[string][]AggRow, spec AggSpecInfo, path []stri
 		}
 		bucket := map[string]any{"key": key, "key_as_string": keyStr, "doc_count": r.Count}
 		for _, sub := range spec.SubAggs {
+			if f.stopped() {
+				return nil
+			}
 			if isPipelineAggKind(sub.Kind) {
 				continue
 			}
 			if metricAggKinds[sub.Kind] {
-				bucket[sub.Name] = metricValue(sub, r.Fields)
+				bucket[sub.Name] = f.metricValue(sub, r.Fields)
 			}
 		}
 		out = append(out, bucket)

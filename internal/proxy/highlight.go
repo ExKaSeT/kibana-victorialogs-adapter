@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"html"
 	"path"
@@ -26,17 +27,20 @@ func readHighlight(body []byte) *highlightRequest {
 	return req.Highlight
 }
 
-func applyHighlights(hits []response.ESHit, body []byte) {
+func applyHighlights(ctx context.Context, hits []response.ESHit, body []byte) error {
+	if err := searchBudgetError(ctx); err != nil {
+		return err
+	}
 	if len(hits) == 0 {
-		return
+		return nil
 	}
 	req := readHighlight(body)
 	if req == nil {
-		return
+		return nil
 	}
 	node, err := query.Parse(body)
 	if err != nil {
-		return
+		return nil
 	}
 	phrases := keywordPhrases(node)
 	pre, post := "<em>", "</em>"
@@ -44,6 +48,11 @@ func applyHighlights(hits []response.ESHit, body []byte) {
 		pre, post = req.PreTags[0], req.PostTags[0]
 	}
 	for i := range hits {
+		if i%256 == 0 {
+			if err := searchBudgetError(ctx); err != nil {
+				return err
+			}
+		}
 		hit := &hits[i]
 		for _, phrase := range phrases {
 			value, ok := hit.Source[phrase.Field].(string)
@@ -59,6 +68,7 @@ func applyHighlights(hits []response.ESHit, body []byte) {
 			hit.Highlight[phrase.Field] = []string{pre + value + post}
 		}
 	}
+	return searchBudgetError(ctx)
 }
 
 func keywordPhrases(node query.ASTNode) []*query.MatchPhraseNode {

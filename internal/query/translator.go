@@ -8,8 +8,8 @@ import (
 
 // Translator wraps a Registry. Build once at startup via New() and inject into proxy.
 type Translator struct {
-	registry     *Registry
-	streamLabels map[string]string
+	registry *Registry
+	plan     filterPlan
 }
 
 // New returns a Translator with all built-in handlers registered.
@@ -33,7 +33,8 @@ func newTranslator(defaultFields []string, declaredTypes map[string]string, unkn
 	reg.Register(&MatchAllHandler{})
 	reg.Register(&TermHandler{keywordAliases: aliases, streamLabels: streamLabels})
 	reg.Register(&RangeHandler{FieldTypes: fieldTypes, keywordAliases: aliases})
-	reg.Register(NewBoolHandler(reg))
+	plan := filterPlan{fieldTypes: fieldTypes, aliases: aliases, labels: streamLabels, unknownMatchAsText: unknownMatchAsText}
+	reg.Register(&BoolHandler{registry: reg, plan: plan})
 	reg.Register(&QueryStringHandler{fieldTypes: fieldTypes, keywordAliases: aliases})
 	reg.Register(&WildcardHandler{fieldTypes: fieldTypes, keywordAliases: aliases})
 	reg.Register(&ExistsHandler{keywordAliases: aliases})
@@ -51,7 +52,7 @@ func newTranslator(defaultFields []string, declaredTypes map[string]string, unkn
 	reg.Register(&wrapperHandler{queryType: "function_score", registry: reg})
 	reg.Register(&wrapperHandler{queryType: "boosting", registry: reg})
 	reg.Register(&DisMaxHandler{registry: reg})
-	return &Translator{registry: reg, streamLabels: streamLabels}
+	return &Translator{registry: reg, plan: plan}
 }
 
 // WithDefaultFields scopes fieldless multi_match clauses without changing the
@@ -75,18 +76,42 @@ func (t *Translator) WithStreamFields(defaultFields []string, fieldTypes, stream
 
 // Translate converts ES Query DSL JSON bytes to a LogsQL query string.
 func (t *Translator) Translate(body []byte) (string, error) {
+	filter, _, err := t.SearchFilters(body)
+	return filter, err
+}
+
+// SearchFilters returns equivalent filters for aggregations and bounded pages.
+// For a standalone exclusion the last-N search pays the stream selector cost
+// repeatedly. The row filter is faster there, while counts can skip streams.
+func (t *Translator) SearchFilters(body []byte) (string, string, error) {
 	node, err := Parse(body)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if len(t.streamLabels) == 0 {
-		return t.registry.Translate(node)
+	if hasQueryPipeline(node) {
+		return "", "", &UnsupportedFeatureError{Kind: KindQuery, Feature: "query_string", Reason: "fieldless query strings cannot contain LogsQL pipelines"}
 	}
+	t.plan.mergeExclusions(node)
 	var selectors []streamCondition
-	node = takeStreamConditions(node, t.streamLabels, &selectors)
+	if len(t.plan.labels) != 0 {
+		node = takeStreamConditions(node, t.plan.labels, &selectors)
+	}
 	filter, err := t.registry.Translate(node)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return prependStreamSelector(renderStreamConditions(selectors), filter), nil
+	if HasPipeline(filter) {
+		return "", "", &UnsupportedFeatureError{Kind: KindQuery, Feature: "filter", Reason: "query filters cannot contain LogsQL pipelines"}
+	}
+	full := prependStreamSelector(renderStreamConditions(selectors), filter)
+	if filter == matchAllLogsQL && len(selectors) == 1 && selectors[0].negate {
+		s := selectors[0]
+		// The extracted label is already the physical field name.
+		row, err := (&TermsHandler{}).Translate(&TermsNode{Field: s.label, Values: s.values})
+		if err != nil {
+			return "", "", err
+		}
+		return full, "NOT " + row, nil
+	}
+	return full, full, nil
 }

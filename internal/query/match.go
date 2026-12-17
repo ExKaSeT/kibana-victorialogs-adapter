@@ -31,12 +31,15 @@ func (h *MatchHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("match handler: wrong node type")
 	}
+	if n.Query == "" {
+		return "", ErrMatchNone
+	}
 	field := h.keywordAliases.source(n.Field)
 	typ := h.fieldTypes[n.Field]
-	if filter, handled, err := matchScalar(field, typ, n.Query); handled {
-		return filter, err
-	}
-	if (typ == "text" || typ == "" && h.unknownAsText) && len(strings.Fields(n.Query)) > 0 {
+	switch matchOperation(field, typ, false, h.unknownAsText) {
+	case scalarMatch:
+		return matchScalar(field, typ, n.Query)
+	case nativeMatch:
 		return matchText(n.Field, n.Query, n.Operator), nil
 	}
 	terms := splitTerms(n.Query)
@@ -77,54 +80,82 @@ func (h *MatchPhraseHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("match_phrase handler: wrong node type")
 	}
+	if n.Query == "" {
+		return "", ErrMatchNone
+	}
 	field := h.keywordAliases.source(n.Field)
 	typ := h.fieldTypes[n.Field]
-	if filter, handled, err := matchScalar(field, typ, n.Query); handled {
-		return filter, err
-	}
-	if typ == "text" {
-		return strconv.Quote(n.Field) + ":i(" + strconv.Quote(n.Query) + ")", nil
+	switch matchOperation(field, typ, true, false) {
+	case scalarMatch:
+		return matchScalar(field, typ, n.Query)
+	case nativeMatch:
+		return strconv.Quote(n.Field) + ":" + strconv.Quote(n.Query), nil
 	}
 	return exactValue(n.Field, n.Query), nil
 }
 
-func matchScalar(field, typ, value string) (filter string, handled bool, err error) {
+type matchKind int
+
+const (
+	scalarMatch matchKind = iota
+	nativeMatch
+	regexpMatch
+	exactPhraseMatch
+)
+
+// matchOperation is shared by the handlers and filter planner. A match on an
+// unmapped field can use regexp, while a match_phrase on the same field is exact.
+func matchOperation(field, typ string, phrase, unknownAsText bool) matchKind {
+	switch {
+	case isNumericFieldType(typ), typ == "boolean", typ == "keyword", typ == "constant_keyword", typ == "wildcard", field == "_id":
+		return scalarMatch
+	case typ == "text", !phrase && typ == "" && unknownAsText:
+		return nativeMatch
+	case phrase:
+		return exactPhraseMatch
+	default:
+		return regexpMatch
+	}
+}
+
+func matchScalar(field, typ, value string) (string, error) {
 	switch {
 	case isNumericFieldType(typ):
 		if err := validateNumber(typ, value); err != nil {
-			return "", true, err
+			return "", err
 		}
 		switch typ {
 		case "byte", "short", "integer", "long":
 			n, err := strconv.ParseInt(value, 10, 64)
 			if err != nil {
-				return "", true, &FieldValueError{Type: "number_format_exception", Reason: fmt.Sprintf("For input string: %q", value)}
+				return "", &FieldValueError{Type: "number_format_exception", Reason: fmt.Sprintf("For input string: %q", value)}
 			}
-			return exactValue(field, strconv.FormatInt(n, 10)), true, nil
+			return exactValue(field, strconv.FormatInt(n, 10)), nil
 		case "unsigned_long":
 			n, err := strconv.ParseUint(value, 10, 64)
 			if err != nil {
-				return "", true, &FieldValueError{Type: "number_format_exception", Reason: fmt.Sprintf("For input string: %q", value)}
+				return "", &FieldValueError{Type: "number_format_exception", Reason: fmt.Sprintf("For input string: %q", value)}
 			}
-			return exactValue(field, strconv.FormatUint(n, 10)), true, nil
+			return exactValue(field, strconv.FormatUint(n, 10)), nil
 		}
-		return strconv.Quote(field) + ":range[" + value + "," + value + "]", true, nil
+		return strconv.Quote(field) + ":range[" + value + "," + value + "]", nil
 	case typ == "boolean":
 		if value != "true" && value != "false" {
-			return "", true, &FieldValueError{Type: "illegal_argument_exception", Reason: fmt.Sprintf("failed to parse boolean value %q", value)}
+			return "", &FieldValueError{Type: "illegal_argument_exception", Reason: fmt.Sprintf("failed to parse boolean value %q", value)}
 		}
-		return exactValue(field, value), true, nil
-	case typ == "keyword", typ == "constant_keyword", typ == "wildcard", field == "_id":
-		return exactValue(field, value), true, nil
+		return exactValue(field, value), nil
 	default:
-		return "", false, nil
+		return exactValue(field, value), nil
 	}
 }
 
 func matchText(field, value, operator string) string {
 	terms := strings.Fields(value)
+	if len(terms) == 0 {
+		return matchAllLogsQL
+	}
 	for i, term := range terms {
-		terms[i] = strconv.Quote(field) + ":i(" + strconv.Quote(term) + ")"
+		terms[i] = strconv.Quote(field) + ":" + strconv.Quote(term)
 	}
 	if operator == "and" {
 		return "(" + strings.Join(terms, " AND ") + ")"
@@ -219,8 +250,7 @@ func escapeTerms(terms []string) []string {
 	return esc
 }
 
-// vlPhrase wraps s in VL's phrase filter field:~"...", escaping only the inner
-// double quote so backslash regex escapes (e.g. "\.") survive intact.
+// vlPhrase renders the escaped regular expression used for phrase matching.
 func vlPhrase(field, s string) string {
-	return fmt.Sprintf(`%s:~"%s"`, field, strings.ReplaceAll(s, `"`, `\"`))
+	return FormatField(field) + ":~" + strconv.Quote(s)
 }

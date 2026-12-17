@@ -12,6 +12,7 @@ const field = 'app';
 const keyword = 'app.keyword';
 const exactSelector = /\{app="KEK"\}/;
 const alternativesSelector = /\{app in \("(?:KEK","API|API","KEK")"\)\}/;
+const exclusionsSelector = /\{app not_in \("(?:KEK","API|API","KEK")"\)\}/;
 const subject = (scope, name) => scope.locator('[data-test-subj~="' + name + '"]');
 
 function event(event_id, time, app, _msg = 'ready') {
@@ -73,7 +74,9 @@ function assertSelector(label, requests, selector) {
   for (const { query } of reads) {
     assert.doesNotMatch(query, /\|\s*(?:copy|delete)\b/, label + ': ' + query);
     assert.doesNotMatch(query, /\bapp\.keyword\b/, label + ' must read the source field: ' + query);
-    if (selector) assert.match(query.split('|')[0], selector, label + ' must select the stream before the pipelines');
+    if (selector === exclusionsSelector && !query.includes(' | ')) {
+      assert.match(query, /^NOT app:in\((?:"KEK","API"|"API","KEK")\)$/);
+    } else if (selector) assert.match(query.split('|')[0], selector, label + ' must select the stream before the pipelines');
     else assert.doesNotMatch(query.split('|')[0], /\{app\b/, label + ' must use an ordinary row filter');
   }
 }
@@ -131,7 +134,7 @@ function actions(page) {
     ['app IS KEK', edit('is', 'KEK'), isKEK, exactSelector],
     ['app IS ONE OF KEK, API', edit('is one of', ['KEK', 'API']), isOneOf, alternativesSelector],
     ['app IS NOT KEK', edit('is not', 'KEK'), inverse(isKEK)],
-    ['app IS NOT ONE OF KEK, API', edit('is not one of', ['KEK', 'API']), inverse(isOneOf)],
+    ['app IS NOT ONE OF KEK, API', edit('is not one of', ['KEK', 'API']), inverse(isOneOf), exclusionsSelector],
     ['app EXISTS', edit('exists'), hasApp],
     ['app DOES NOT EXIST', edit('does not exist'), inverse(hasApp)],
   ];
@@ -170,7 +173,7 @@ async function observe(env, label, action, select, selector) {
         selector.test(query.split(' | ', 1)[0])), label + ' must aggregate within the selected stream');
     }
     if (label.startsWith('_msg IS NOT')) {
-      assert.ok(check.victoriaTraffic.some(({ query }) => /NOT .*"?_msg"?:i\("timeout"\)/.test(query)));
+      assert.ok(check.victoriaTraffic.some(({ query }) => /NOT .*"?_msg"?:"timeout"/.test(query)));
     }
   }
 }

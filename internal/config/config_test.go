@@ -31,23 +31,6 @@ func TestFieldCacheTTLFromEnv(t *testing.T) {
 	}
 }
 
-func TestStreamThreshold(t *testing.T) {
-	if got := mustLoad(t).Search.StreamThreshold; got != 1000 {
-		t.Errorf("default stream threshold = %d, want 1000", got)
-	}
-
-	t.Setenv("PROXY_STREAM_THRESHOLD", "250")
-	if got := mustLoad(t).Search.StreamThreshold; got != 250 {
-		t.Errorf("env stream threshold = %d, want 250", got)
-	}
-
-	c := defaults()
-	c.Search.StreamThreshold = -1
-	if err := c.Validate(); err == nil {
-		t.Error("negative stream threshold must fail validation")
-	}
-}
-
 func TestLegacySettings(t *testing.T) {
 	for _, tc := range []struct {
 		name, env, value string
@@ -162,7 +145,6 @@ func TestValidate(t *testing.T) {
 		{"zero TTL", func(c *Config) { c.FieldCache.TTL = 0 }, true},
 		{"zero max entries", func(c *Config) { c.FieldCache.MaxEntries = 0 }, true},
 		{"empty bolt_path", func(c *Config) { c.SavedObjects.BoltPath = "" }, true},
-		{"zero scroll_ttl", func(c *Config) { c.SavedObjects.ScrollTTL = 0 }, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

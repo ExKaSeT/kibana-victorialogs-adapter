@@ -1,6 +1,9 @@
 package query
 
-import "fmt"
+import (
+	"fmt"
+	"regexp"
+)
 
 type RegexpNode struct {
 	Field   string
@@ -18,5 +21,8 @@ func (h *RegexpHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("regexp handler: wrong node type")
 	}
-	return fmt.Sprintf(`%s:~"%s"`, h.keywordAliases.source(n.Field), n.Pattern), nil
+	if _, err := regexp.Compile(n.Pattern); err != nil {
+		return "", &UnsupportedFeatureError{Kind: KindQuery, Feature: "regexp", Reason: "pattern is not supported by the backend regular expression syntax"}
+	}
+	return vlPhrase(h.keywordAliases.source(n.Field), n.Pattern), nil
 }

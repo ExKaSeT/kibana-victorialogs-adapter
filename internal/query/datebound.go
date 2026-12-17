@@ -11,7 +11,7 @@ import (
 // parseDateBound applies the date range endpoint's rounding in its time zone.
 func parseDateBound(value, format, op string, loc *time.Location) (time.Time, error) {
 	roundUp := op == "gt" || op == "lte"
-	bound := time.Time{}
+	var bound time.Time
 	math := ""
 	if strings.HasPrefix(value, "now") {
 		bound, math = time.Now().In(loc), strings.TrimPrefix(value, "now")

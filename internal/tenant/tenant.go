@@ -4,6 +4,7 @@ package tenant
 
 import (
 	"context"
+	"errors"
 	"path"
 )
 
@@ -42,6 +43,23 @@ func (r *Resolver) Resolve(index string) (Tenant, bool) {
 		}
 	}
 	return Tenant{}, false
+}
+
+// ResolveList requires every index to have the same effective destination.
+// Unmatched indices target the zero tenant, just like explicitly mapped zero IDs.
+func (r *Resolver) ResolveList(indices []string) (Tenant, bool, error) {
+	if len(indices) == 0 {
+		return Tenant{}, false, nil
+	}
+	resolved, mapped := r.Resolve(indices[0])
+	for _, index := range indices[1:] {
+		other, ok := r.Resolve(index)
+		if other != resolved {
+			return Tenant{}, false, errors.New("search spans VictoriaLogs tenants")
+		}
+		mapped = mapped || ok
+	}
+	return resolved, mapped, nil
 }
 
 type ctxKey struct{}

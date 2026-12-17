@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -42,7 +43,7 @@ func TestFieldCache_Get_servesFromCacheBeforeExpiry(t *testing.T) {
 		return []FieldMeta{{Name: "cached", Type: "text"}}, nil
 	})
 
-	fields, err := fc.Get()
+	fields, err := fc.Get(t.Context())
 	if err != nil || len(fields) != 1 {
 		t.Fatalf("Get() = %v, %v; want one field", fields, err)
 	}
@@ -65,7 +66,7 @@ func TestFieldCache_Get_respectsMaxEntries(t *testing.T) {
 		return fields, nil
 	})
 
-	got, _ := fc.Get()
+	got, _ := fc.Get(t.Context())
 	if len(got) != 2 {
 		t.Errorf("expected 2 fields (max_entries=2), got %d", len(got))
 	}
@@ -80,9 +81,9 @@ func TestFieldCache_Invalidate_clearsCache(t *testing.T) {
 		return []FieldMeta{{Name: "field1", Type: "text"}}, nil
 	})
 
-	_, _ = fc.Get()
+	_, _ = fc.Get(t.Context())
 	fc.Invalidate()
-	_, _ = fc.Get()
+	_, _ = fc.Get(t.Context())
 
 	if calls != 2 {
 		t.Errorf("expected 2 fetch calls after invalidation, got %d", calls)
@@ -159,7 +160,7 @@ func (f fieldNamesTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 func assertField(t *testing.T, fc *FieldCache, name string) {
 	t.Helper()
-	fields, err := fc.Get()
+	fields, err := fc.Get(t.Context())
 	if err != nil || len(fields) != 1 || fields[0].Name != name {
 		t.Errorf("Get() = %v, %v; want field %q", fields, err, name)
 	}
@@ -194,6 +195,50 @@ func TestFieldCache_Get_sharesInitialLoad(t *testing.T) {
 	})
 }
 
+func TestFieldCache_Get_cancelsIndividualWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fc := NewFieldCache(Config{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		fc.SetFetchFunc(func(string) ([]FieldMeta, error) {
+			calls.Add(1)
+			<-release
+			return []FieldMeta{{Name: "initial"}}, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := make(chan error, 1)
+		go func() {
+			_, err := fc.Get(ctx)
+			first <- err
+		}()
+		synctest.Wait()
+		waiter, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		second := make(chan error, 1)
+		go func() {
+			_, err := fc.Get(waiter)
+			second <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Errorf("first waiter error = %v", err)
+		}
+		if err := <-second; !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("second waiter error = %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Errorf("field discovery calls = %d, want 1", calls.Load())
+		}
+		close(release)
+		assertField(t, fc, "initial")
+		if calls.Load() != 1 {
+			t.Errorf("refresh was repeated: %d calls", calls.Load())
+		}
+	})
+}
+
 func TestFieldCache_Get_retriesAfterBackoff(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -223,7 +268,7 @@ func TestFieldCache_Get_retriesAfterBackoff(t *testing.T) {
 					wantCalls, wantErr = 2, nil
 				}
 				check := func() {
-					fields, err := fc.Get()
+					fields, err := fc.Get(t.Context())
 					if !slices.Equal(fields, tc.value) || !errors.Is(err, wantErr) {
 						t.Errorf("Get() = %v, %v; want %v, %v", fields, err, tc.value, wantErr)
 					}

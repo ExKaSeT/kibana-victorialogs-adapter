@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { discover, discoverSource } from './discover.mjs';
 import { prepareMappedUI, prepareUI, request } from './fixture.mjs';
-import { upstreamKql } from './kql-corpus.mjs';
+import { candidateKqlIDs, upstreamKql } from './kql-corpus.mjs';
 
 function expectedClauses(fileNumber, expression, fields) {
   if (fileNumber === '10' && expression && !expression.includes(':')) {
@@ -82,8 +82,11 @@ export function classicKqlCase(fileNumber, expressions) {
     },
     load: async () => async (options) => {
       try {
+        const standQueries = options.stand === 'candidate' ? queries.map((query) => ({
+          ...query, ids: candidateKqlIDs[fileNumber]?.[query.kql] ?? query.ids,
+        })) : queries;
         const observation = await discover({
-          ...options, queries, searchOptions: { timeout: 10_000, requireCompletedSearch: true },
+          ...options, queries: standQueries, searchOptions: { timeout: 10_000, requireCompletedSearch: true },
         });
         return { ...observation, fieldCaps: options.fieldCaps };
       } catch (error) {

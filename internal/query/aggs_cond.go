@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"time"
 )
 
 // condBucketKinds are bucket aggregations defined by a per-bucket filter rather
@@ -55,7 +56,7 @@ func (p *aggPlanner) walkCond(s AggSpec, path []string) (AggSpec, error) {
 // walkRareTerms plans rare_terms like terms but sorted ascending (least
 // frequent first) — there is no per-bucket filter.
 func (p *aggPlanner) walkRareTerms(s AggSpec, path []string) (AggSpec, error) {
-	s.GroupPart = p.groupPart(s.Field, s.BackendField())
+	s.GroupPart = p.groupPart(s.Field, FormatField(s.BackendField()))
 	nodePath := append(append([]string{}, path...), s.GroupPart)
 	d := p.draft(nodePath)
 	d.extraFilter = joinAggFilters(p.condChain...)
@@ -93,7 +94,7 @@ func condBuckets(s AggSpec, tr *Translator) ([]condBucket, error) {
 		if s.SourceField != "" {
 			return []condBucket{{cond: "NOT " + fieldExists(s.SourceField)}}, nil
 		}
-		return []condBucket{{cond: "-" + s.Field + ":*"}}, nil
+		return []condBucket{{cond: "-" + FormatField(s.Field) + ":*"}}, nil
 	case "range":
 		return rangeBuckets(s)
 	case "date_range":
@@ -156,10 +157,18 @@ func rangeBuckets(s AggSpec) ([]condBucket, error) {
 		rm, _ := r.(map[string]any)
 		var conds []string
 		if from, ok := rm["from"]; ok {
-			conds = append(conds, fmt.Sprintf("%s:>=%s", s.BackendField(), formatValue(from)))
+			value := formatValue(from)
+			if validateNumber("double", value) != nil {
+				return nil, unsafeAggBound(s.Kind)
+			}
+			conds = append(conds, fmt.Sprintf("%s:>=%s", FormatField(s.BackendField()), value))
 		}
 		if to, ok := rm["to"]; ok {
-			conds = append(conds, fmt.Sprintf("%s:<%s", s.BackendField(), formatValue(to)))
+			value := formatValue(to)
+			if validateNumber("double", value) != nil {
+				return nil, unsafeAggBound(s.Kind)
+			}
+			conds = append(conds, fmt.Sprintf("%s:<%s", FormatField(s.BackendField()), value))
 		}
 		out = append(out, condBucket{label: rangeLabel(rm, i), cond: strings.Join(conds, " AND ")})
 	}
@@ -167,8 +176,7 @@ func rangeBuckets(s AggSpec) ([]condBucket, error) {
 }
 
 // dateRangeBuckets turns a "date_range" agg into per-range _time filters. The
-// ES field is ignored in favor of VL's _time; bounds are used verbatim (ISO-8601
-// or epoch) so date-math expressions pass straight through to VL.
+// ES field is ignored in favor of VL's _time; bounds are resolved before formatting.
 func dateRangeBuckets(s AggSpec) ([]condBucket, error) {
 	ranges, _ := s.Raw["ranges"].([]any)
 	out := make([]condBucket, 0, len(ranges))
@@ -176,21 +184,40 @@ func dateRangeBuckets(s AggSpec) ([]condBucket, error) {
 		rm, _ := r.(map[string]any)
 		var conds []string
 		if from, ok := rm["from"]; ok {
-			conds = append(conds, "_time:>="+dateRangeBound(from))
+			bound, err := dateRangeBound(from, "gte", s)
+			if err != nil {
+				return nil, err
+			}
+			conds = append(conds, "_time:>="+bound)
 		}
 		if to, ok := rm["to"]; ok {
-			conds = append(conds, "_time:<="+dateRangeBound(to))
+			bound, err := dateRangeBound(to, "lte", s)
+			if err != nil {
+				return nil, err
+			}
+			conds = append(conds, "_time:<="+bound)
 		}
 		out = append(out, condBucket{label: rangeLabel(rm, i), cond: strings.Join(conds, " AND ")})
 	}
 	return out, nil
 }
 
-func dateRangeBound(v any) string {
-	if f, ok := v.(float64); ok {
-		return fmt.Sprintf("%d", int64(f))
+func dateRangeBound(v any, op string, s AggSpec) (string, error) {
+	format, _ := s.Raw["format"].(string)
+	zone, _ := s.Raw["time_zone"].(string)
+	loc, err := timestampLocation(zone)
+	if err != nil {
+		return "", unsafeAggBound(s.Kind)
 	}
-	return fmt.Sprint(v)
+	bound, err := parseDateBound(formatValue(v), format, op, loc)
+	if err != nil {
+		return "", unsafeAggBound(s.Kind)
+	}
+	return bound.Format(time.RFC3339Nano), nil
+}
+
+func unsafeAggBound(kind string) error {
+	return &UnsupportedFeatureError{Kind: KindAggregation, Feature: kind, Reason: "invalid or unsupported filter bound"}
 }
 
 // ipRangeBuckets turns an "ip_range" agg into per-range ipv4_range() filters,
@@ -201,7 +228,10 @@ func ipRangeBuckets(s AggSpec) ([]condBucket, error) {
 	for i, r := range ranges {
 		rm, _ := r.(map[string]any)
 		from, to := ipRangeBounds(rm)
-		out = append(out, condBucket{label: rangeLabel(rm, i), cond: fmt.Sprintf("%s:ipv4_range(\"%s\",\"%s\")", s.BackendField(), from, to)})
+		if net.ParseIP(from).To4() == nil || net.ParseIP(to).To4() == nil {
+			return nil, unsafeAggBound(s.Kind)
+		}
+		out = append(out, condBucket{label: rangeLabel(rm, i), cond: fmt.Sprintf("%s:ipv4_range(%q,%q)", FormatField(s.BackendField()), from, to)})
 	}
 	return out, nil
 }

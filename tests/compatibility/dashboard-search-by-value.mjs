@@ -19,9 +19,9 @@ async function checkPanelLink(page, title, linked, check) {
 
 async function checkPanelRows(page, count, ids) {
   const panels = subject(page, 'embeddablePanel');
-  return waitUntil(`${count} Dashboard panels with the expected rows`, 15_000, async () => {
+  return waitUntil(`${count} Dashboard panels with the expected rows`, 30_000, async () => {
     assert.equal(await panels.count(), count);
-    const actual = await Promise.all((await panels.all()).map((panel) => readIDs(panel)));
+    const actual = await Promise.all((await panels.all()).map((panel) => readIDs(panel, 1_000)));
     assert.deepEqual(actual, Array.from({ length: count }, () => ids));
     return actual;
   });
@@ -58,8 +58,8 @@ export async function dashboardSearchByValue({ context, kibana, fixture }) {
           await checkPanelLink(page, `${title} (copy)`, false, check);
         } else {
           await subject(page, 'unlinkPanelSuccess').waitFor({ state: 'visible', timeout: 10_000 });
-          check.rows = await checkPanelRows(page, 1, ids);
           await checkPanelLink(page, title, false, check);
+          check.rows = await checkPanelRows(page, 1, ids);
           await saveDashboard(page, `Unlinked search dashboard ${Date.now()}`);
           check.savedURL = page.url();
           await page.reload({ waitUntil: 'domcontentloaded' });

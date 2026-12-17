@@ -20,21 +20,23 @@ func (h *TermHandler) Translate(node ASTNode) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("expected TermNode, got %T", node)
 	}
-	if h.streamLabels[n.Field] != "" || h.keywordAliases[n.Field] != "" {
+	if n.Value == "" {
+		return "", ErrMatchNone
+	}
+	if n.exactComparison(h.keywordAliases, h.streamLabels) {
 		return exactValue(h.keywordAliases.source(n.Field), n.Value), nil
 	}
-	// Keep existing token searches for bare values, including values stored
-	// inside JSON-encoded arrays. Quote composite literals as a single value.
-	if bareTerm.MatchString(n.Field) && bareTerm.MatchString(n.Value) && n.Value[0] != '-' {
-		return n.Field + ":" + n.Value, nil
-	}
-	return exactValue(n.Field, n.Value), nil
+	return FormatField(n.Field) + ":" + n.Value, nil
+}
+
+// Bare terms on ordinary fields search tokens, including values inside
+// JSON-encoded arrays. The planner must never fold these into exact lists.
+func (n *TermNode) exactComparison(aliases keywordAliases, labels map[string]string) bool {
+	return labels[n.Field] != "" || aliases[n.Field] != "" ||
+		!bareTerm.MatchString(n.Field) || !bareTerm.MatchString(n.Value) || n.Value[0] == '-'
 }
 
 func exactValue(field, value string) string {
-	if value == "" {
-		return emptyValue(field)
-	}
 	return strconv.Quote(field) + ":=" + strconv.Quote(value)
 }
 

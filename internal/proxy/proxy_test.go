@@ -55,13 +55,15 @@ func newTestMetrics(t *testing.T) *metrics.Metrics {
 	return m
 }
 
-// newTestProxy builds a Proxy with a stub VL server (returns empty NDJSON) and a temp BoltDB
+// newTestProxy builds a Proxy with a stub VL server (zero hits) and a temp BoltDB
 // for saved objects.
 func newTestProxy(t *testing.T) (*Proxy, *metrics.Metrics) {
 	t.Helper()
 
-	vlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
+	vlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.FormValue("query"), " | stats count() as count") {
+			fmt.Fprintln(w, `{"count":"0"}`)
+		}
 	}))
 	t.Cleanup(vlSrv.Close)
 
@@ -163,6 +165,15 @@ func TestClassify(t *testing.T) {
 		{"cat indices", http.MethodGet, "/_cat/indices", RouteMetadata},
 		{"aliases is saved-object op", http.MethodPost, "/_aliases", RouteSavedObject},
 		{"root pit search is saved-object op", http.MethodPost, "/_search", RouteSavedObject},
+		{"kibana search with scroll parameter", http.MethodPost, "/.kibana_8.19.25_001/_search?scroll=1m", RouteSavedObject},
+		{"kibana GET search with scroll parameter", http.MethodGet, "/.kibana_8.19.25_001/_search?scroll=1m", RouteSavedObject},
+		{"kibana msearch with scroll parameter", http.MethodPost, "/.kibana_task_manager/_msearch?scroll=1m", RouteSavedObject},
+		{"log search with scroll parameter", http.MethodPost, "/logs-*/_search?scroll=1m", RouteLogQuery},
+		{"root search with scroll parameter", http.MethodPost, "/_search?scroll=1m", RouteLogQuery},
+		{"scroll continuation", http.MethodGet, "/_search/scroll?scroll_id=opaque", RouteLogQuery},
+		{"scroll clear", http.MethodDelete, "/_search/scroll/opaque", RouteLogQuery},
+		{"indexed scroll continuation", http.MethodPost, "/logs-*/_search/scroll", RouteLogQuery},
+		{"indexed scroll clear", http.MethodDelete, "/.kibana_8.19.25_001/_search/scroll/opaque", RouteLogQuery},
 		{"reindex is saved-object op", http.MethodPost, "/_reindex", RouteSavedObject},
 		{"tasks is saved-object op", http.MethodGet, "/_tasks/abc", RouteSavedObject},
 		{"pit is saved-object op", http.MethodDelete, "/_pit", RouteSavedObject},
@@ -888,14 +899,14 @@ func TestExecuteSearch_MissingQueryDefaultsToMatchAll(t *testing.T) {
 	p := newSearchProxy(vl)
 
 	// ES treats a body with no "query" as match_all; the adapter must not reject it as 400.
-	body := []byte(`{"size":0,"track_total_hits":false}`)
+	body := []byte(`{"size":1,"track_total_hits":false}`)
 	out := p.executeSearch(httptest.NewRequest(http.MethodPost, "/logs/_search", bytes.NewReader(body)), body, "logs")
 
 	if out.status != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (missing query is match_all), msg = %s", out.status, out.msg)
 	}
-	if out.logsql != "*" {
-		t.Errorf("logsql = %q, want *", out.logsql)
+	if len(vl.queries) != 1 || vl.queries[0] != "*" {
+		t.Errorf("queries = %q, want [*]", vl.queries)
 	}
 }
 
@@ -1324,10 +1335,13 @@ type tenantVL struct {
 	present []bool
 }
 
-func (v *tenantVL) Query(ctx context.Context, _ string, _, _ time.Time, _ int) (io.ReadCloser, error) {
+func (v *tenantVL) Query(ctx context.Context, logsql string, _, _ time.Time, _ int) (io.ReadCloser, error) {
 	t, ok := tenant.FromContext(ctx)
 	v.tenants = append(v.tenants, t)
 	v.present = append(v.present, ok)
+	if strings.HasSuffix(logsql, " | stats count() as count") {
+		return io.NopCloser(strings.NewReader(`{"count":"0"}`)), nil
+	}
 	return io.NopCloser(strings.NewReader("")), nil
 }
 
@@ -1380,290 +1394,4 @@ func TestLogQueryWithoutTenantRule(t *testing.T) {
 			t.Errorf("query %d carries tenant %+v, want none for unmatched index", i, vl.tenants[i])
 		}
 	}
-}
-
-// streamVL fakes VictoriaLogs for streaming tests: hit queries return three
-// rows, count pipelines return 7, and every call records the limit it got.
-type streamVL struct {
-	limits []int
-}
-
-func (v *streamVL) Query(_ context.Context, logsql string, _, _ time.Time, limit int) (io.ReadCloser, error) {
-	v.limits = append(v.limits, limit)
-	if strings.Contains(logsql, "count() as count") {
-		return io.NopCloser(strings.NewReader(`{"count":"7"}` + "\n")), nil
-	}
-	return io.NopCloser(strings.NewReader(
-		`{"_time":"2026-06-26T01:00:00Z","service":"a"}` + "\n" +
-			`{"_time":"2026-06-26T01:00:01Z","service":"b"}` + "\n" +
-			`{"_time":"2026-06-26T01:00:02Z","service":"c"}` + "\n")), nil
-}
-
-func newStreamProxy(vl *streamVL, threshold int) *Proxy {
-	return New(Options{
-		VL:              vl,
-		Translator:      query.New(),
-		Metadata:        metadata.NewRegistry(metadata.RegistryConfig{}),
-		Logger:          slog.Default(),
-		StreamThreshold: threshold,
-	})
-}
-
-func doSearch(t *testing.T, p *Proxy, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/logs/_search", strings.NewReader(body))
-	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, req)
-	return rec
-}
-
-func TestSearchStreamsLargeSize(t *testing.T) {
-	vl := &streamVL{}
-	p := newStreamProxy(vl, 100)
-
-	rec := doSearch(t, p, `{"size":500,"query":{"match_all":{}}}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
-	}
-	var resp response.ESSearchResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, rec.Body.String())
-	}
-	if len(resp.Hits.Hits) != 3 {
-		t.Errorf("hits = %d, want 3", len(resp.Hits.Hits))
-	}
-	if resp.Hits.Total.Value != 7 {
-		t.Errorf("total = %d, want 7 (from count query)", resp.Hits.Total.Value)
-	}
-	if got := resp.Hits.Hits[0].Source["@timestamp"]; got != "2026-06-26T01:00:00Z" {
-		t.Errorf("@timestamp = %v, want remapped _time", got)
-	}
-	// The hit query must be capped at the requested size.
-	found := false
-	for _, l := range vl.limits {
-		if l == 500 {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("VL limits = %v, want one call with limit 500", vl.limits)
-	}
-}
-
-func TestSearchBelowThresholdBuffers(t *testing.T) {
-	vl := &streamVL{}
-	p := newStreamProxy(vl, 100)
-
-	rec := doSearch(t, p, `{"size":5,"query":{"match_all":{}}}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
-	}
-	var resp response.ESSearchResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, rec.Body.String())
-	}
-	if len(resp.Hits.Hits) != 3 {
-		t.Errorf("hits = %d, want 3", len(resp.Hits.Hits))
-	}
-}
-
-func TestSearchStreamDisabledByZeroThreshold(t *testing.T) {
-	vl := &streamVL{}
-	p := newStreamProxy(vl, 0)
-
-	body := `{"size":10000,"query":{"match_all":{}}}`
-	if p.shouldStream(httptest.NewRequest(http.MethodPost, "/logs/_search", nil), []byte(body)) {
-		t.Fatal("zero threshold should disable streaming for a valid large request")
-	}
-	rec := doSearch(t, p, body)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
-	}
-	var resp response.ESSearchResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-	if len(resp.Hits.Hits) != 3 {
-		t.Errorf("hits = %d, want 3", len(resp.Hits.Hits))
-	}
-}
-
-func TestSearchWithAggsNeverStreams(t *testing.T) {
-	vl := &streamVL{}
-	p := newStreamProxy(vl, 10)
-
-	body := `{"size":50,"query":{"match_all":{}},"aggs":{"by_svc":{"terms":{"field":"service"}}}}`
-	rec := doSearch(t, p, body)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-	if _, ok := raw["aggregations"]; !ok {
-		t.Errorf("aggregations missing — aggs request must use the buffered path: %s", rec.Body.String())
-	}
-}
-
-// scrollVL mimics VictoriaLogs' /select/logsql/query semantics for paging tests:
-// it returns rows whose _time falls inside [start, end), in ascending
-// _time order, capped at limit (limit <= 0 means unbounded — the behaviour the
-// scroll bug relied on). Every call is recorded so tests can assert the window
-// and limit each continuation sent downstream.
-type scrollVL struct {
-	rows  []scrollRow
-	calls []scrollCall
-}
-
-type scrollRow struct {
-	t      time.Time
-	ndjson string
-}
-
-type scrollCall struct {
-	logsql     string
-	start, end time.Time
-	limit      int
-}
-
-func (m *scrollVL) Query(_ context.Context, logsql string, start, end time.Time, limit int) (io.ReadCloser, error) {
-	m.calls = append(m.calls, scrollCall{logsql: logsql, start: start, end: end, limit: limit})
-	var selected []string
-	for _, row := range m.rows {
-		if !start.IsZero() && row.t.Before(start) {
-			continue
-		}
-		if !end.IsZero() && !row.t.Before(end) {
-			continue
-		}
-		selected = append(selected, row.ndjson)
-		if limit > 0 && len(selected) >= limit {
-			break
-		}
-	}
-	if len(selected) == 0 {
-		return io.NopCloser(strings.NewReader("")), nil
-	}
-	return io.NopCloser(strings.NewReader(strings.Join(selected, "\n") + "\n")), nil
-}
-
-// TestSearch_ScrollContinuationAdvances verifies that _search/scroll pages
-// advance past the first page: the cursor narrows the time window, the original
-// end bound and page size are preserved, and each continuation returns the next
-// slice of rows (rather than re-reading the whole matching set with limit:0).
-func TestSearch_ScrollContinuationAdvances(t *testing.T) {
-	ts := func(sec int) (time.Time, string) {
-		t := time.Date(2026, 7, 3, 1, 0, sec, 0, time.UTC)
-		return t, `{"_time":"` + t.Format(time.RFC3339) + `","i":"` + strconv.Itoa(sec) + `"}`
-	}
-	rows := make([]scrollRow, 0, 6)
-	for sec := 0; sec <= 5; sec++ {
-		tt, nd := ts(sec)
-		rows = append(rows, scrollRow{t: tt, ndjson: nd})
-	}
-	vl := &scrollVL{rows: rows}
-	p := New(Options{
-		VL:         vl,
-		Translator: query.New(),
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Scrolls:    response.NewScrollStore(time.Minute),
-	})
-
-	// Initial search: size 2 inside a pinned @timestamp window. The term keeps
-	// the translator on a well-trodden path; the @timestamp range is stripped
-	// and carried on the scroll context as the time window to preserve.
-	body := `{"size":2,"track_total_hits":false,"query":{"bool":{"must":[` +
-		`{"term":{"service":"checkout"}},` +
-		`{"range":{"@timestamp":{"gte":"2026-07-03T01:00:00Z","lte":"2026-07-03T01:00:05Z"}}}]}}}`
-	req := httptest.NewRequest(http.MethodPost, "/logs/_search?scroll=1m", strings.NewReader(body))
-	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("initial search status = %d, body: %s", rec.Code, rec.Body.String())
-	}
-	var page1 response.ESSearchResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &page1); err != nil {
-		t.Fatalf("decode page 1: %v\n%s", err, rec.Body.String())
-	}
-	if page1.ScrollID == "" {
-		t.Fatal("scroll_id missing — scroll context was not created")
-	}
-	if got := sourceIDs(page1.Hits.Hits); !equalStringSlices(got, []string{"0", "1"}) {
-		t.Fatalf("page 1 ids = %v, want [0 1] (first size rows by ascending _time)", got)
-	}
-
-	continueScroll := func(scrollID string) response.ESSearchResponse {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/_search/scroll", strings.NewReader(`{"scroll_id":"`+scrollID+`"}`))
-		crec := httptest.NewRecorder()
-		p.ServeHTTP(crec, req)
-		if crec.Code != http.StatusOK {
-			t.Fatalf("scroll continue status = %d, body: %s", crec.Code, crec.Body.String())
-		}
-		var resp response.ESSearchResponse
-		if err := json.Unmarshal(crec.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("decode scroll page: %v\n%s", err, crec.Body.String())
-		}
-		return resp
-	}
-
-	page2 := continueScroll(page1.ScrollID)
-	if got := sourceIDs(page2.Hits.Hits); !equalStringSlices(got, []string{"2", "3"}) {
-		t.Fatalf("page 2 ids = %v, want [2 3] (cursor must advance past page 1)", got)
-	}
-
-	// The continuation sent to VL must carry the original end bound and the page
-	// size, and start just past the page-1 cursor (01:00:01 + 1ns).
-	contCall := vl.calls[len(vl.calls)-1]
-	wantStart := time.Date(2026, 7, 3, 1, 0, 1, 1, time.UTC)
-	if !contCall.start.Equal(wantStart) {
-		t.Errorf("continuation start = %v, want %v (cursor+1ns)", contCall.start, wantStart)
-	}
-	wantEnd := time.Date(2026, 7, 3, 1, 0, 5, 1, time.UTC)
-	if !contCall.end.Equal(wantEnd) {
-		t.Errorf("continuation end = %v, want %v (original window preserved)", contCall.end, wantEnd)
-	}
-	if contCall.limit != 2 {
-		t.Errorf("continuation limit = %d, want 2 (page size, not 0/unbounded)", contCall.limit)
-	}
-	if contCall.logsql != "service:checkout" {
-		t.Errorf("continuation logsql = %q, want service:checkout", contCall.logsql)
-	}
-
-	page3 := continueScroll(page1.ScrollID)
-	if got := sourceIDs(page3.Hits.Hits); !equalStringSlices(got, []string{"4", "5"}) {
-		t.Fatalf("page 3 ids = %v, want [4 5] (final slice)", got)
-	}
-
-	page4 := continueScroll(page1.ScrollID)
-	if len(page4.Hits.Hits) != 0 {
-		t.Fatalf("page 4 ids = %v, want empty (scroll exhausted)", sourceIDs(page4.Hits.Hits))
-	}
-}
-
-func sourceIDs(hits []response.ESHit) []string {
-	out := make([]string, 0, len(hits))
-	for _, h := range hits {
-		if v, ok := h.Source["i"]; ok {
-			if s, ok := v.(string); ok {
-				out = append(out, s)
-			} else {
-				out = append(out, "<non-string>")
-			}
-		}
-	}
-	return out
-}
-
-func equalStringSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

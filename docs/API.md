@@ -24,7 +24,7 @@ checks.
 |---|---|---|
 | Saved objects | `/.kibana*`, `/api/saved_objects/*`, and SO/migration ops (`/_alias*`, `/_pit`, `/_reindex`, `/_tasks*`, `/_mget`, root `POST /_search` (pit), root `/_bulk`) | Embedded bbolt database |
 | Security | `/_security/*` | `metadata.SecurityHandler` stub |
-| Log query | Indexed `_search`, root and indexed `_msearch`, `_async_search`, scroll continuation, and the partial ES\|QL endpoints `/_query` and `/_query/async` | Translated log reads against VictoriaLogs |
+| Log query | Indexed `_search`, root and indexed `_msearch`, `_async_search`, and the partial ES\|QL endpoints `/_query` and `/_query/async` | Translated log reads against VictoriaLogs |
 | Metadata | Logical log index declarations, default search fields, field capabilities, and compatibility responses for cluster metadata such as `/_nodes`, `/_license`, ILM, snapshots, and templates | Stored mappings and settings, cached field discovery, or stubs depending on the endpoint |
 | Default | everything else | 404 JSON |
 
@@ -34,23 +34,38 @@ checks.
 
 | Method & path | Support | Notes |
 |---|---|---|
-| `POST /{index}/_search` | **translated** | Query DSL → LogsQL. Supports bounded pages ordered by `@timestamp` and `_doc` with `search_after`. Plain hit requests can stream. |
+| `POST /{index}/_search` | **translated** | Query DSL → LogsQL. Supports bounded pages ordered by `@timestamp` and `_doc` with `search_after`. |
 | `POST /_search` | **savedobjects** | Root search is a saved-object PIT search (no VL call). |
 | `POST /_msearch`, `POST /{index}/_msearch` | **translated** | NDJSON header/body pairs. Each pair reuses the indexed search execution path and yields an independent result in `{"responses":[...]}`. |
 | `POST /{index}/_async_search` | **translated** | Executed synchronously and returned in the `_async_search` envelope (`is_running=false`). |
 | `GET /_async_search/{id}` | **stubbed** | Returns a completed envelope with empty hits. Submission executes synchronously and saves no result for retrieval. |
 | `DELETE /_async_search/{id}` | **stubbed** | Acknowledges the request. There is no running job to cancel. |
-| `POST /_search/scroll` | **translated** | Scroll contexts expire after `PROXY_SCROLL_TTL` (default `1m`). |
+| `GET/POST/DELETE /_search/scroll[/{id}]` | **unsupported** | HTTP 400 `unsupported_feature`, including indexed variants. |
 | `POST /_query`, `POST /_query/async` | **partial** | Limited ES\|QL translation returns a `{columns, values}` table. See [ES\|QL limitations](#esql-limitations). |
 
-Cancellation follows the original HTTP request. When Kibana or another caller cancels its request to the adapter, the adapter cancels the active VictoriaLogs search or aggregation through the request context. A browser-side cancellation reaches the adapter when Kibana closes the corresponding upstream request. Shared field discovery uses its own timeout. [Field discovery cache](SETUP.md#field-discovery-cache)
+For translated searches, `timeout` in the URL or at the top of the search body
+limits the whole plan, including waiting for field discovery, response reads and result preparation. The earliest deadline wins.
+In `_msearch` the URL limit covers the batch and a body limit covers its item.
+When the batch budget expires, completed items keep their results and the remaining items receive their own timeout errors in the HTTP 200 response.
+Use an integer with d, h, m, s, ms, micros, us, nanos or ns. Zero expires
+immediately. A value of -1 adds no limit. Invalid durations return HTTP 400.
+The adapter reserves 5% (up to 100 ms) for reporting the error and passes
+the remaining time to VictoriaLogs. `wait_for_completion_timeout` does not
+set this budget. Backend read and count failures are reported before a successful search response begins. The adapter checks the deadline again when the plan finishes and before returning success for a search or batch item.
 
-Each `_msearch` item selects a VictoriaLogs tenant using its NDJSON header index
-and the first matching `PROXY_TENANTS` rule. When the header omits the index,
-an indexed request uses the URL index and a root request uses the default
-`logs` selector. A single item spanning multiple tenants returns an
-`unsupported_feature` error in that item. Other items in the same batch can
-query their own tenants. Each adapter connects to one VictoriaLogs URL.
+Cancellation follows the original HTTP request. When Kibana or another caller cancels its request to the adapter, the adapter cancels the active VictoriaLogs search or aggregation through the request context. A browser-side cancellation reaches the adapter when Kibana closes the corresponding upstream request. A search stops waiting for shared field discovery when its context expires; the discovery request continues under its own timeout. [Field discovery cache](SETUP.md#field-discovery-cache)
+
+Indexed `_search` and `_async_search` and each `_msearch` item resolve every
+index in their target list using the first matching `PROXY_TENANTS` rule.
+Comma-separated URL indices, NDJSON header strings and NDJSON header arrays
+use the same resolution. An empty or omitted header index falls back to the
+URL index list, or to the default `logs` selector for a root `_msearch`.
+Unmatched indices target the default tenant (AccountID=0, ProjectID=0).
+If all indices resolve to the same tenant, the entire list is used for the
+search. A list spanning multiple tenants returns HTTP 400
+`unsupported_feature` before contacting VictoriaLogs. In `_msearch`, the error
+is returned in that item and other items can query their own tenants. Each
+adapter connects to one VictoriaLogs URL.
 
 For a single concrete `_msearch` target other than `logs` or `_all`,
 routed by `PROXY_TENANTS` to a non-default VictoriaLogs tenant, an empty
@@ -74,6 +89,17 @@ format and `strict_date_optional_time_nanos`. `date` also accepts
 hit identity. Pass the returned sort tuple unchanged as `search_after` with
 `from=0`. The adapter limits `from + size` to 10,000.
 
+The effective `(@timestamp, _doc)` tuple may be shared by multiple stored
+documents. This can occur for identical records with generated IDs, repeated
+assigned IDs at the same effective timestamp, or different records whose
+fields produce the same input to the current ID hash. If a page ends within
+such a group, `search_after` skips the remaining instances with the same tuple.
+The exact hit total still counts all matches, so subsequent pages can end
+before all instances have been returned. Use a unique assigned ID for each
+stored event to reduce the risk. The numeric `_doc` is a 53-bit hash of the
+index and ID, which can still collide. Stable `search_after` walks with distinct
+effective sort keys passed the synthetic comparison. [R23 research](compatibility/R23-RESULTS.md)
+
 For requests fetching hits (`size > 0`), a nonzero `from`, `collapse`, other
 sort fields, and time sort options outside the bounded paging path return HTTP
 400 with `unsupported_feature` and the reason. The adapter rejects these requests
@@ -81,14 +107,18 @@ before it reads documents, counts matches, or fetches aggregations from Victoria
 The same contract applies to `_async_search`. In `_msearch`, the error appears
 in the affected item. Unsorted requests use `size` to limit the backend page.
 Aggregation-only requests (`size: 0`) still follow the aggregation and count path.
-Legacy scroll uses the backend timestamp order and requires `from=0` with
-no `search_after` or `collapse`.
+Legacy Scroll returns HTTP 400 `unsupported_feature` on log search requests
+with the `scroll` parameter, on root `/_search?scroll=1m` requests and on
+continuation or clear requests. Indexed saved-object searches retain their
+saved-object routing when the URL contains a scroll parameter. In log
+`_msearch`, entries with a scroll option fail independently. A batch-wide
+scroll URL parameter returns HTTP 400 for the entire batch. Use
+`search_after` for Discover pages.
 
-Indexed `_search` can stream hits in a single JSON response when `size` meets
-`PROXY_STREAM_THRESHOLD` (default `1000`). Ordered searches, aggregations,
-scroll, highlighting and the `rest_total_hits_as_int=true` response format use
-the buffered response path. Highlighting covers exact keyword `match_phrase`
-values in requested fields. [Search response streaming settings](SETUP.md#search-response-streaming)
+All log search results are prepared before the HTTP response is sent.
+Highlighting covers exact keyword `match_phrase` values in requested fields.
+See [response shape](#response-shape-translated-_search) for hit totals and the
+legacy integer format.
 
 ### ES|QL limitations
 
@@ -142,8 +172,14 @@ threshold. A real field with the same name takes precedence over the generated
 subfield. The VictoriaLogs field list provides names, so declare types such as
 numeric and boolean when the data view needs them. `@timestamp` is still a date.
 Field discovery uses the default VictoriaLogs tenant over its full retention.
+On a cold cache, a request that needs inferred fields waits for discovery.
+If discovery fails, searches, `_mapping`, and `_field_caps` report a backend
+error using the normal timeout and cancellation classification. A successful
+field list can be empty or omit a requested field. Requests covered by declared
+mappings can resolve their fields without contacting discovery.
 After the default `5m` TTL, the first request that needs inferred fields
-starts a background refresh and uses the last successful list. Use the
+starts a background refresh and uses the last successful list, including when
+the refresh fails. Use the
 `.keyword` subfield for exact matching on inferred `text` fields. Configured
 stream fields use the rules in [Stream fields](#stream-fields). [Field cache settings](SETUP.md#field-discovery-cache)
 
@@ -241,9 +277,31 @@ Supported query families:
 - **Wrappers:** `constant_score`, `function_score`, `boosting`, `dis_max`
   (delegate to inner query; boost/scoring ignored).
 
+Fieldless `query_string` and `simple_query_string` accept filter text only.
+User-defined LogsQL pipeline stages are rejected before search execution with
+HTTP 400 `unsupported_feature`. In `_msearch`, the error applies to the
+individual item. Pipes inside quoted tokens, escaped pipes, and the Lucene
+`||` operator are not treated as stage separators. Field-scoped string queries
+retain their existing translation rules. ES|QL and adapter-generated pipelines
+continue to use their existing execution paths.
+
+Structured DSL filters format field names and values as LogsQL tokens. Pipes,
+quotes and backslashes in structured values can be searched as literals.
+Wildcard filters preserve `*` and `?` pattern syntax and regular expressions
+preserve supported alternatives and escapes. An invalid regular expression or
+an aggregation filter bound that cannot be translated safely returns HTTP 400
+`unsupported_feature` before the search. The same rules apply to nested
+boolean filters and conditional aggregation filters.
+
+Text branches of `match` and `match_phrase` use case-sensitive LogsQL words
+and phrases, including inside exclusions. Searching for `Signal` misses
+`signal` and `SIGNAL`. Excluding it leaves both variants visible. This
+differs from Elasticsearch analyzers that lowercase tokens. Review saved
+searches and dashboards. Documents, totals and histograms use the same rule.
+
 `match_phrase` uses exact equality for keyword values. Fieldless `multi_match`
 uses the declared `index.query.default_field` when set. Fuzzy matching uses a
-regex approximation.
+literal-contains regular expression approximation.
 
 `_time` / `@timestamp` ranges are extracted to LogsQL `start` / `end` with ES
 date-math (`now-15m`, `now-7d`, `now-1M`).
@@ -261,7 +319,7 @@ message. For `keyword`, the phrase matches the entire field value.
 | **IS ONE OF** | At least one phrase from the list must match. A list with one value selects the same rows as **IS** with that value. |
 | **IS NOT ONE OF** | Excludes rows that match any listed phrase. A list with one value selects the same rows as **IS NOT** with that value. Rows where the field is missing remain eligible. |
 | **EXISTS** | The field has an indexed value, regardless of whether the value matches a phrase. |
-| **DOES NOT EXIST** | The field has no indexed value. For explicit empty strings, see the [ingestion contract](#empty-keyword-strings). |
+| **DOES NOT EXIST** | The field has no indexed value. For empty strings, see the [search contract](#empty-keyword-strings). |
 
 On the comparison fixture, a single Bootstrap phrase returns one row with
 either **IS** or **IS ONE OF**. Adding the OOMKilled phrase to **IS ONE OF**
@@ -287,7 +345,11 @@ applies remaining filters to the selected streams. For example, adding
 `_msg IS NOT "timeout"` keeps the stream restriction on `app`.
 
 Mixed OR expressions run as one ordinary log filter, with exact comparisons
-on configured keywords. Negative and existence checks, explicit empty values,
+on configured keywords. Multiple required exact exclusions can use a single
+`not_in` selector. Missing labels pass these exclusions. When this is
+the only predicate, document pages use the equivalent row filter `NOT …:in(...)`
+while counts and aggregations keep the selector. Single negative
+comparisons, existence checks,
 wildcards, prefixes, regexps, fuzzy queries, fieldless queries, and clauses
 with nondefault matching semantics use regular translation. An independent
 required exact condition can still narrow a query containing those clauses.
@@ -300,8 +362,11 @@ full retention period, every source, and every tenant. [Setup](SETUP.md#stream-f
 
 ## Aggregation coverage
 
-The planner validates aggregations before fetching hits and groups VictoriaLogs
-queries by bucket path.
+The adapter parses `aggs` or `aggregations`, including nested definitions,
+before executing the search plan. Malformed structures return HTTP 400
+`status_exception` with a generic explanation. Valid but unsupported
+aggregations return `unsupported_feature`. The planner groups VictoriaLogs
+queries by bucket path. Invalid results from VictoriaLogs return HTTP 502.
 
 For an eligible Discover `_async_search` with `size: 0`, `track_total_hits: true`, and one native `@timestamp` histogram with `min_doc_count: 1`, the adapter uses the sum of bucket counts as the exact hit total. When the request requires an exact total and the histogram can discard matching events, the adapter counts the matches separately. [Verified query trace](compatibility/TEST-SPEC-STATUS.md#перехват-victorialogs)
 
@@ -367,10 +432,13 @@ All errors are ES-shaped JSON bodies:
 |---|---|---|---|
 | Unsupported feature | 400 | `unsupported_feature` | The adapter has no translation for the ES query or aggregation. The WARN log records `kind` (`query` / `aggregation` / `pipeline-agg`), `feature`, and `reason`. The error increments `kibana_proxy_translation_errors_total{error_type="unsupported"}`. |
 | Unsupported log page | 400 | `unsupported_feature` | The requested hit ordering, offset, or collapse cannot use bounded timestamp paging. |
-| Parse / malformed body | 400 | `status_exception` | JSON or NDJSON body failed to parse. Counted as `kibana_proxy_translation_errors_total{error_type="parse"}`. |
+| Parse / malformed body | 400 | `status_exception` | JSON or NDJSON body or aggregation structure failed to parse. Counted as `kibana_proxy_translation_errors_total{error_type="parse"}`. |
 | Invalid search window or cursor | 400 | `illegal_argument_exception` | Invalid `from`, `size`, or `search_after`. |
 | Invalid mapped field value | 400 | Type-specific, e.g. `number_format_exception` | The query value does not match the declared field type. |
-| Backend failure | 502 | `status_exception` | VictoriaLogs error. Counted in `kibana_proxy_backend_errors_total`. |
+| Search deadline | 500 | `timeout_exception` | Confirmed execution timeout before the response starts. A failed required count aborts the search. Batch items report errors independently. |
+| Backend failure | 502 | `status_exception` | Required field discovery failed without cached metadata, or a VictoriaLogs search or result failed. Counted in `kibana_proxy_backend_errors_total`. |
+
+For VictoriaLogs HTTP 503, the adapter reads up to 2048 bytes of diagnostic text (plus one byte to detect overflow) for at most 250 ms, subject to the search deadline. A confirmed execution timeout returns HTTP 500. Unclassified responses and queue saturation return HTTP 502 while the search budget permits.
 
 ### Structured unsupported-feature set
 
@@ -428,34 +496,30 @@ workflows are outside the adapter's supported scope.
 
 `_time` is mapped to `@timestamp`. For ingestion that supplies a non-empty string
 `_id`, the adapter uses it as the hit ID and removes it from `_source`. Other
-hits have a generated ID. When requested, `rest_total_hits_as_int=true` returns
-`hits.total` as an integer. The adapter obtains the matching count from the
-ordered scan or a dedicated `stats count()` pipeline. Multi-level aggregation
-trees are reassembled from the per-node stats results by
-`response.FormatAggsMulti`. Only the Boolean `track_total_hits: false`
-opts out of counting. Numeric caps are treated as requests for the exact
-count.
+hits have a generated ID. Translated `_search`, `_async_search` and each
+`_msearch` item support the following hit total formats.
+
+| `track_total_hits` | Default response | `rest_total_hits_as_int=true` | Count |
+|---|---|---|---|
+| `false` | `hits.total` omitted | `hits.total: -1` (unknown) | Skipped |
+| `true`, omitted or numeric threshold | `{ "value": N, "relation": "eq" }` | `N` | Exact |
+
+For indexed `_search` and `_async_search`, an explicit `track_total_hits` URL
+parameter takes precedence over the body. For `_msearch`, specify it in each
+item's body. Numeric thresholds retain the adapter's exact-count behavior.
+The count uses a dedicated `stats count()` pipeline or, for eligible Discover
+histograms, the sum of all bucket counts. Multi-level aggregation trees are
+reassembled from the per-node stats results by `response.FormatAggsMulti`.
 
 ### Empty keyword strings
 
-VictoriaLogs drops empty strings from stored log rows. To preserve an explicit
-empty string for Classic KQL, add the reserved `_kvl_empty_fields` array when
-writing the log to VictoriaLogs. Its elements are the full field names whose
-input values are exactly `""`. Use dotted paths for flattened fields. Omit the
-array when there are no empty strings. Omit names for null and missing values,
-the reserved array itself, and the timestamp, ID, and stream metadata fields.
-
-```json
-{"status":"","http.extension":"","_kvl_empty_fields":["status","http.extension"]}
-```
-
-The adapter uses the array for `exists` and exact empty-string filters,
-restores the empty fields in `_source`, and hides the array from hit sources
-and field capabilities. Declare a field in the logical mapping if it only
-occurs with empty values. Rows previously ingested without this metadata
-retain VictoriaLogs' original missing-field representation.
-For fieldless searches over all stored values, use `index.query.default_field`
-to limit the search to user fields when the array is present.
+VictoriaLogs treats empty scalar strings as missing. The adapter does not
+restore them. Missing values, nulls and empty strings fail `exists` and count
+toward `missing`. An explicit equality filter for an empty string matches
+nothing. Use a negated existence check to select missing values. A `terms`
+list ignores empty strings and matches nothing if no values remain. This
+differs from Elasticsearch. A blank search bar still selects all documents
+within the other filters.
 
 ## References
 

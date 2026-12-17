@@ -50,7 +50,10 @@ func TestStreamFieldMappingAndCapabilities(t *testing.T) {
 		t.Errorf("agent text capability = %#v", capability)
 	}
 
-	definitions := registry.LogFields("logs", nil)
+	definitions, err := registry.LogFields(t.Context(), "logs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := map[string]string{"app": "app", "app.keyword": "app", "container.name": "container.name", "container.name.keyword": "container.name"}
 	if labels := StreamLabels(definitions); !maps.Equal(labels, want) {
 		t.Errorf("stream labels = %v, want %v", labels, want)
@@ -81,7 +84,10 @@ func TestStreamFieldDeclaredAndPhysicalDefinitions(t *testing.T) {
 		t.Errorf("mixed subfield definitions = %#v", capabilities.Fields["app.keyword"])
 	}
 
-	inferred := registry.LogFields("logs", nil)
+	inferred, err := registry.LogFields(t.Context(), "logs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	physical := inferred["logs"]["app.keyword"]
 	if physical.Type != "long" || physical.SourceField != "" || physical.StreamField != "" {
 		t.Errorf("physical field definition = %#v", physical)
@@ -90,7 +96,10 @@ func TestStreamFieldDeclaredAndPhysicalDefinitions(t *testing.T) {
 		t.Errorf("physical field resolved as a label: %v", labels)
 	}
 
-	mixed := registry.LogFields("logs*", mappings)
+	mixed, err := registry.LogFields(t.Context(), "logs*", mappings)
+	if err != nil {
+		t.Fatal(err)
+	}
 	explicit := mixed["logs-declared"]["app.keyword"]
 	if explicit.Type != "keyword" || explicit.SourceField != "app" {
 		t.Errorf("declared field definition = %#v", explicit)
@@ -106,7 +115,10 @@ func TestStreamLabelsRequireAutomaticDefinitionsOnEveryIndex(t *testing.T) {
 		json.RawMessage(`{}`),
 		json.RawMessage(`{"properties":{"app":{"type":"keyword","fields":{"keyword":{"type":"keyword"}}}}}`),
 	} {
-		fields := registry.LogFields("logs*", map[string]json.RawMessage{"logs-declared": mapping})
+		fields, err := registry.LogFields(t.Context(), "logs*", map[string]json.RawMessage{"logs-declared": mapping})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(fields) != 2 || fields["logs"]["app.keyword"].SourceField != "app" {
 			t.Fatalf("mixed fields did not include both indices: %v", fields)
 		}

@@ -1,0 +1,23 @@
+# Single serial runner. Only the addressed adapter receives a search.
+services:
+  common:
+    image: kvl-abc-b:c88ea74
+    networks: [candidate]
+    depends_on: [victorialogs]
+    environment: &settings
+      PROXY_STREAM_FIELDS: app
+      PROXY_VL_URL: http://victorialogs:9428
+      PROXY_ES_VERSION: "8.19.25"
+      GOMEMLIMIT: "1GiB"
+  original:
+    image: kvl-opt-base:a22b446
+    environment: *settings
+    networks: [candidate]
+  insensitive:
+    image: kvl-abc-c:local
+    environment: *settings
+    networks: [candidate]
+  sensitive:
+    image: kvl-abc-d:local
+    environment: *settings
+    networks: [candidate]

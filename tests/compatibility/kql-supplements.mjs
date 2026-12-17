@@ -125,29 +125,42 @@ async function observeFixture(backend, data, fieldNames, observeRow) {
 async function preparePresence(backend, kibana, victorialogs, data) {
   if (victorialogs) {
     await defineLogMappings(backend, data);
-    await seedVictoriaLogs(victorialogs, { ...data, preserveEmptyStrings: true });
+    await seedVictoriaLogs(victorialogs, data);
   } else {
     await seedElasticsearch(backend, data);
   }
   const describePresence = (row) => ({
     id: row.event_id, hasField: Object.hasOwn(row, 'present'), value: row.present, extension: row['extension.raw'],
-    hasEmptyFieldMetadata: Object.hasOwn(row, '_kvl_empty_fields'),
   });
   const observed = await observeFixture(backend, data, Object.keys(data.extraFieldTypes), describePresence);
-  const empty = observed.documents.find(({ id }) => id === 'empty');
-  assert.equal(empty.value, '', 'explicit empty string must survive in the search hit');
-  assert.ok(observed.documents.every(({ hasEmptyFieldMetadata }) => !hasEmptyFieldMetadata));
+  const expected = new Map([
+    ['missing', undefined], ['null', victorialogs ? undefined : null],
+    ['empty', victorialogs ? undefined : ''], ['nonempty', 'defined'],
+  ]);
+  for (const { id, hasField, value } of observed.documents) {
+    assert.equal(hasField, expected.get(id) !== undefined, id);
+    assert.equal(value, expected.get(id), id);
+  }
+  const { aggregations } = await request(backend, `/${data.index}/_search`, {
+    method: 'POST',
+    body: {
+      size: 0, query: { term: { fixture: data.tag } },
+      aggs: { absent: { missing: { field: 'present' } } },
+    },
+  });
+  observed.missingCount = aggregations.absent.doc_count;
+  assert.equal(observed.missingCount, victorialogs ? 3 : 2);
   if (victorialogs) {
     const params = new URLSearchParams({ query: `fixture:"${data.tag}"` });
     const raw = await rawRequest(victorialogs, `/select/logsql/query?${params}`);
     assert.ok(raw.ok, raw.text);
     const rows = raw.text.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
     assert.deepEqual(rows.map(({ event_id }) => event_id).sort(), data.events.map(({ event_id }) => event_id).sort());
-    observed.victoriaLogsDocuments = rows.map((row) => ({
-      ...describePresence(row), emptyFields: row._kvl_empty_fields,
-    }));
-    assert.deepEqual(rows.filter((row) => Object.hasOwn(row, '_kvl_empty_fields'))
-      .map(({ event_id, _kvl_empty_fields }) => [event_id, JSON.parse(_kvl_empty_fields)]), [['empty', ['present']]]);
+    observed.victoriaLogsDocuments = rows.map(describePresence);
+    for (const row of rows) {
+      assert.equal(Object.hasOwn(row, 'present'), expected.get(row.event_id) !== undefined, row.event_id);
+      assert.equal(row.present, expected.get(row.event_id), row.event_id);
+    }
   }
   await createView(kibana, data);
   return observed;
@@ -163,7 +176,7 @@ async function observeDiscover(options, queries) {
 }
 
 export const classicKqlPresence = {
-  requirement: 'Classic data view distinguishes empty keyword from absent/null and supports dotted fields and unknown field names.',
+  requirement: 'Classic treats empty keywords as absent only on the adapter. Exact empty equality matches no candidate documents. Dotted and unknown fields retain their behavior.',
   source: kibanaSource('src/platform/test/functional/apps/discover/group5/_filter_editor.ts',
     'Uses the upstream extension.raw field in the KQL bar. A four-row supplemental fixture separates omitted, null, empty and nonempty values. Elasticsearch treats null and missing as absent.',
     [`https://github.com/elastic/elasticsearch/blob/${elasticsearch}/x-pack/plugin/kql/src/yamlRestTest/resources/rest-api-spec/test/kql/40_kql_exist_query.yml`]),
@@ -171,9 +184,10 @@ export const classicKqlPresence = {
   prepare: preparePresence,
   load: async () => (options) => observeDiscover(options, [
     { kql: 'extension.raw:css', ids: ['nonempty', 'empty'], clauses: [term('extension.raw', 'css')] },
-    { kql: 'present:*', ids: ['nonempty', 'empty'], clauses: [['exists', 'present']] },
-    { kql: 'NOT present:*', ids: ['null', 'missing'], clauses: [['exists', 'present']] },
-    { kql: 'present:""', ids: ['empty'], clauses: [term('present', '')] },
+    { kql: 'present:*', ids: options.stand === 'candidate' ? ['nonempty'] : ['nonempty', 'empty'], clauses: [['exists', 'present']] },
+    { kql: 'NOT present:*', ids: options.stand === 'candidate' ? ['empty', 'null', 'missing'] : ['null', 'missing'], clauses: [['exists', 'present']] },
+    { kql: 'present:""', ids: options.stand === 'candidate' ? [] : ['empty'], clauses: [term('present', '')] },
+    { kql: 'NOT present:""', ids: options.stand === 'candidate' ? ['nonempty', 'empty', 'null', 'missing'] : ['nonempty', 'null', 'missing'], clauses: [term('present', '')] },
     { kql: 'absent_field:*', ids: [] },
   ]),
 };

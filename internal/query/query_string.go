@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -84,15 +85,50 @@ func (aliases keywordAliases) rewriteFilter(filter string) string {
 	return result.String()
 }
 
-// HasPipeline reports whether a LogsQL pipe appears outside a quoted token.
+// HasPipeline reports whether a LogsQL stage separator appears outside a
+// quoted token, ignoring escaped pipes and the Lucene || operator.
 func HasPipeline(logsQL string) bool {
 	for i := 0; i < len(logsQL); i++ {
 		switch logsQL[i] {
 		case '"', '\'', '`':
 			i = quotedLogTokenEnd(logsQL, i) - 1
+		case '\\':
+			i++
 		case '|':
+			if i+1 < len(logsQL) && logsQL[i+1] == '|' {
+				i++
+				continue
+			}
 			return true
 		}
 	}
 	return false
+}
+
+// hasQueryPipeline checks participating fieldless query strings before the
+// translator extracts stream selectors. Optional should clauses are ignored
+// under the same conditions as BoolHandler.
+func hasQueryPipeline(node ASTNode) bool {
+	switch n := node.(type) {
+	case *QueryStringNode:
+		return len(n.Fields) == 0 && HasPipeline(n.Query)
+	case *BoolNode:
+		if slices.ContainsFunc(n.Must, hasQueryPipeline) ||
+			slices.ContainsFunc(n.Filter, hasQueryPipeline) ||
+			slices.ContainsFunc(n.MustNot, hasQueryPipeline) {
+			return true
+		}
+		return (n.MinimumShouldMatch > 0 || len(n.Must)+len(n.Filter) == 0) &&
+			slices.ContainsFunc(n.Should, hasQueryPipeline)
+	case *ConstantScoreNode:
+		return hasQueryPipeline(n.Inner)
+	case *FunctionScoreNode:
+		return hasQueryPipeline(n.Inner)
+	case *BoostingNode:
+		return hasQueryPipeline(n.Positive)
+	case *DisMaxNode:
+		return slices.ContainsFunc(n.Queries, hasQueryPipeline)
+	default:
+		return false
+	}
 }

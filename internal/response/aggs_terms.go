@@ -18,27 +18,47 @@ type termOrder struct {
 	descending bool
 }
 
-func selectTerms(results map[string][]AggRow, spec AggSpecInfo, groups map[string]*aggBucketGroup, order []string, out *ESAggBuckets) []string {
+func (f *aggFormatter) selectTerms(results map[string][]AggRow, spec AggSpecInfo, groups map[string]*aggBucketGroup, order []string, out *ESAggBuckets) []string {
 	minimum := int64(1)
 	if value, ok := spec.Raw["min_doc_count"]; ok {
 		minimum = int64(toInt(value))
 	}
 	if minimum == 0 {
-		order = appendEmptyTerms(results, spec, groups, order)
+		order = f.appendEmptyTerms(results, spec, groups, order)
 	}
-	order = slices.DeleteFunc(order, func(key string) bool {
-		return groups[key].count < minimum
-	})
+	if f.stoppedNow() {
+		return nil
+	}
+	kept := order[:0]
+	for _, key := range order {
+		if f.stopped() {
+			return nil
+		}
+		if groups[key].count >= minimum {
+			kept = append(kept, key)
+		}
+	}
+	clear(order[len(kept):])
+	order = kept
 
 	rules := termsOrders(spec.Raw["order"])
 	metrics := termsOrderMetrics(spec.SubAggs)
+	if f.stoppedNow() {
+		return nil
+	}
 	slices.SortFunc(order, func(a, b string) int {
 		return compareTermBuckets(groups[a], groups[b], rules, metrics)
 	})
+	if f.stoppedNow() {
+		return nil
+	}
 
 	var other, errorBound int64
 	if spec.Size > 0 && len(order) > spec.Size {
 		for _, key := range order[spec.Size:] {
+			if f.stopped() {
+				return nil
+			}
 			other += groups[key].count
 		}
 		order = order[:spec.Size]
@@ -48,9 +68,12 @@ func selectTerms(results map[string][]AggRow, spec AggSpecInfo, groups map[strin
 	return order
 }
 
-func appendEmptyTerms(results map[string][]AggRow, spec AggSpecInfo, groups map[string]*aggBucketGroup, order []string) []string {
+func (f *aggFormatter) appendEmptyTerms(results map[string][]AggRow, spec AggSpecInfo, groups map[string]*aggBucketGroup, order []string) []string {
 	rows := results[discKey([]string{spec.GroupPart}, termsUniverseDisc)]
 	for _, row := range rows {
+		if f.stopped() {
+			return nil
+		}
 		value, exists := row.Fields[spec.Field]
 		if !exists || value == nil || value == "" {
 			continue

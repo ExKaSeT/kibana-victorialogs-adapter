@@ -202,37 +202,56 @@ export async function defineLogMappings(adapter, { index, baseFieldTypes = field
   });
 }
 
+export async function assertVictoriaRows(base, query, expectedIDs, { idField = 'event_id', ...window } = {}) {
+  const read = async (logsQL) => {
+    const result = await rawRequest(base, '/select/logsql/query?' + new URLSearchParams({ query: logsQL, ...window }));
+    assert.ok(result.ok, result.text);
+    return result.text.trim().split('\n').filter(Boolean).map(JSON.parse);
+  };
+  const rows = await read(query);
+  assert.deepEqual(rows.map((row) => row[idField]).sort(), [...expectedIDs].sort(), `full rows for ${query}`);
+  const [count] = await read(`${query} | stats count() as count`);
+  assert.equal(Number(count?.count ?? 0), expectedIDs.length, `count for ${query}`);
+}
+
 export async function seedVictoriaLogs(victorialogs, {
-  tag, events, streamFields = ['fixture'], documentIDs = false, preserveEmptyStrings = false,
+  tag, events, streamFields = ['fixture'], documentIDs = false,
 }) {
-  const query = new URLSearchParams({ query: `fixture:"${tag}"` });
+  const query = new URLSearchParams({ query: `fixture:=${JSON.stringify(tag)}` });
   const result = await fetch(victorialogs + '/select/logsql/query?' + query, { signal: AbortSignal.timeout(10_000) });
   const body = await result.text();
   assert.ok(result.ok, `VictoriaLogs fixture lookup: HTTP ${result.status} ${body}`);
-  if (body.trim()) {
-    return;
-  }
-  const payload = events.map(({ '@timestamp': timestamp, ...event }) => {
-    const emptyFields = preserveEmptyStrings
-      ? Object.keys(event).filter((field) => event[field] === '')
-      : [];
-    return {
+  if (!body.trim()) {
+    const payload = events.map(({ '@timestamp': timestamp, ...event }) => ({
       _time: timestamp,
       _msg: event.event_id,
       ...event,
       ...(documentIDs && { _id: String(event.event_id) }),
-      ...(emptyFields.length && { _kvl_empty_fields: emptyFields }),
-    };
+    }));
+    const fields = new URLSearchParams({ _stream_fields: streamFields.join(',') });
+    const response = await fetch(victorialogs + '/insert/jsonline?' + fields, {
+      method: 'POST',
+      body: ndjson(payload),
+      headers: { 'content-type': 'application/x-ndjson' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await response.text();
+    assert.ok(response.ok, `VictoriaLogs ingest: HTTP ${response.status} ${text}`);
+  }
+  const ids = events.map(({ event_id }) => String(event_id));
+  await waitUntil(`VictoriaLogs full fixture ${tag}`, 25_000, async () => {
+    await assertVictoriaRows(victorialogs, `fixture:=${JSON.stringify(tag)}`, ids);
+    if (streamFields.includes('fixture')) {
+      await assertVictoriaRows(victorialogs, `{fixture=${JSON.stringify(tag)}}`, ids);
+      for (const field of streamFields.filter((name) => name !== 'fixture')) {
+        const values = new Set(events.map((event) => event[field]).filter((value) => value !== undefined && value !== ''));
+        for (const value of values) {
+          const matching = events.filter((event) => event[field] === value).map(({ event_id }) => String(event_id));
+          await assertVictoriaRows(victorialogs, `{fixture=${JSON.stringify(tag)},${field}=${JSON.stringify(String(value))}}`, matching);
+        }
+      }
+    }
   });
-  const fields = new URLSearchParams({ _stream_fields: streamFields.join(',') });
-  const response = await fetch(victorialogs + '/insert/jsonline?' + fields, {
-    method: 'POST',
-    body: ndjson(payload),
-    headers: { 'content-type': 'application/x-ndjson' },
-    signal: AbortSignal.timeout(10_000),
-  });
-  const text = await response.text();
-  assert.ok(response.ok, `VictoriaLogs ingest: HTTP ${response.status} ${text}`);
 }
 
 async function checkFixture(backend, {
@@ -282,7 +301,9 @@ export async function prepareUI(backend, kibana, victorialogs, dataset, { regist
     await seedElasticsearch(backend, dataset);
   }
   const inferTypes = Boolean(victorialogs) && !registerMappings;
-  const fieldCaps = await waitUntil(`${backend} fixture`, 70_000, () => checkFixture(backend, dataset, inferTypes));
+  // Inferred fields can appear only after the default five-minute cache expires.
+  const fieldCaps = await waitUntil(`${backend} fixture`, inferTypes ? 330_000 : 70_000,
+    () => checkFixture(backend, dataset, inferTypes));
   await request(kibana, '/api/data_views/data_view', {
     method: 'POST',
     headers: { 'kbn-xsrf': 'compatibility-test' },
